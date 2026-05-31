@@ -22,14 +22,48 @@ Companion to the cli wiki's [executor-crate-architecture][cli-wiki] page from th
 | [`noetl_executor::condition::Condition`][exec-cond-ty] | [`executor::case_evaluator`][worker-case] | Structured `{ left, op, right }` envelope. |
 | [`noetl_executor::condition::evaluate_structured_condition`][exec-eval] | [`executor::case_evaluator::CaseEvaluator::evaluate_conditions`][worker-case] | Per-condition evaluation. |
 
-Planned for R-1.2 PR-2d-2 (NATS subscriber adoption — blocked on `noetl-executor 0.3.0` reaching crates.io):
+Adopted in R-1.2 PR-2d-2 ([noetl/worker#6](https://github.com/noetl/worker/pull/6), `noetl-worker 2.0.0`):
 
-| Planned surface | Will be used by | Status |
+| Surface | Worker call site | Notes |
 |---|---|---|
-| [`noetl_executor::worker::source::CommandSource`][exec-src] | new `nats::source::NatsCommandSource` (wraps `NatsSubscriber` + `ControlPlaneClient`) | Trait the wrapper implements; `Worker::process_commands` driven through `source.next()` + `source.ack()` / `source.nack()`. |
-| [`noetl_executor::worker::source::ClaimOutcome`][exec-claim] | NATS source `next()` return path | 4-state enum (`Claimed(Command)` / `AlreadyClaimed` / `RetryLater(String)` / `Failed(String)`) — maps 1:1 onto the worker's pre-PR-2d `ClaimResult`. |
-| [`noetl_executor::worker::source::Pulled<H>`][exec-pulled] | NATS source `next()` return | Generic wrapper `{ outcome, ack: H }` — H is the source's `AckHandle` associated type (`async_nats::jetstream::Message` for the NATS source). |
-| [`noetl_executor::worker::source::Command`][exec-cmd] | translated from `crate::client::Command` at the source seam | Enriched in 0.3.0 with `render_context: HashMap<String, Value>` + `attempts: u32` (both `#[serde(default)]`).  Worker's `Command.render_context()` / `meta.attempts` map cleanly onto these fields. |
+| [`noetl_executor::worker::source::CommandSource`][exec-src] | new [`nats::source::NatsCommandSource`][worker-source] (wraps `NatsSubscriber` + `ControlPlaneClient` + `worker_id`) | Trait the wrapper implements; `Worker::process_commands` drives through `source.next()` + `source.ack()` / `source.nack()`. |
+| [`noetl_executor::worker::source::ClaimOutcome`][exec-claim] | NATS source `next()` return + `Worker::process_commands` match arms | 4-state enum (`Claimed(Command)` / `AlreadyClaimed` / `RetryLater(String)` / `Failed(String)`) — maps 1:1 onto the worker's pre-PR-2d-2 `ClaimResult`. |
+| [`noetl_executor::worker::source::Pulled<H>`][exec-pulled] | NATS source `next()` return | Generic wrapper `{ outcome, ack: H }` — H = worker-local `NatsAckHandle { message, notification }` (NOT bare `Message`).  See "AckHandle design" below. |
+| [`noetl_executor::worker::source::Command`][exec-cmd] | translated from `crate::client::Command` at the source seam; consumed by `CommandExecutor::execute(&Command)` | Enriched in 0.3.0 with `render_context: HashMap<String, Value>` + `attempts: u32`.  Worker's `Command.render_context()` / `meta.attempts` map cleanly. |
+
+### AckHandle design — why `NatsAckHandle { message, notification }` not bare `Message`
+
+The executor's `ClaimOutcome` doesn't carry `execution_id` / `command_id` / `step` on the `AlreadyClaimed` / `RetryLater(String)` / `Failed(String)` variants — only on `Claimed(Command)`.  But `observability.md` Principle 4 says every WARN/ERROR carries `execution_id` as a structured field.
+
+Resolved by embedding the `CommandNotification` in the source's `AckHandle`:
+
+```rust
+pub struct NatsAckHandle {
+    pub message: Message,
+    pub notification: CommandNotification,
+}
+
+impl CommandSource for NatsCommandSource {
+    type AckHandle = NatsAckHandle;
+    // ...
+}
+```
+
+The notification metadata rides through the pull lifecycle alongside the NATS message handle, so `Worker::process_commands` has `execution_id` / `command_id` / `step` available on every variant's log line without forcing another noetl-executor breaking change.
+
+### Lossless `WorkerCommand → ExecutorCommand` translation
+
+| Worker field              | Executor field           | Notes |
+|---                        |---                       |---|
+| `command_id()` (from meta)| `command_id`             | Worker computes a fallback if meta is missing. |
+| `execution_id`            | `execution_id`           | Already `i64` on both sides since R-1.2 PR-2a. |
+| `node_name`               | `step`                   | Worker's `step()` accessor returns `&node_name`. |
+| `action`                  | `tool_kind`              | E.g. `"http"`, `"postgres"`, `"rhai"`. |
+| `context` (full JSON)     | `input`                  | Carries `tool_config` + `cases` + `args` + nested config.  `CommandExecutor::execute` extracts each section separately. |
+| `render_context()`        | `render_context`         | `HashMap<String, Value>` on both sides. |
+| `meta.attempts`           | `attempts`               | Defaults to 0 if missing. |
+
+The `translate_carries_full_context_as_input_including_cases` unit test in `src/nats/source.rs` locks in that nothing gets dropped at the seam — `input` carries the worker's entire `context` JSON so `cases` extraction still works via `command.input.get("cases")`.
 
 ## What stays worker-local
 
@@ -48,11 +82,14 @@ Worker-specific shapes that don't belong in the shared crate:
 
 | Sub-PR | Scope | noetl-worker version | PR |
 |---|---|---|---|
-| R-1.2 PR-2c | First worker PR depending on `noetl-executor`.  Adds `noetl-executor = "0.2"` dep; replaces inline `Operator` + `Condition` + per-condition resolution helpers with re-exports + delegation to `evaluate_structured_condition`.  Keeps pull-loop control flow (`Case` / `CaseAction` / `CaseResult` / `CaseEvaluator`) per § H.10.  `case_evaluator.rs` 437 → 344 LoC (-93 net); 3 new tests lock in worker contract (`first_match_wins`, `no_match_returns_none`, `and_semantics`). | 1.1.0 | [noetl/worker#2](https://github.com/noetl/worker/pull/2) |
+| R-1.2 PR-2c | First worker PR depending on `noetl-executor`.  Adds `noetl-executor = "0.2"` dep; replaces inline `Operator` + `Condition` + per-condition resolution helpers with re-exports + delegation to `evaluate_structured_condition`.  Keeps pull-loop control flow (`Case` / `CaseAction` / `CaseResult` / `CaseEvaluator`) per § H.10.  `case_evaluator.rs` 437 → 344 LoC (-93 net); 3 new tests lock in worker contract. | 1.1.0 → 1.1.2 (after pipeline fix) | [noetl/worker#2](https://github.com/noetl/worker/pull/2) |
+| R-1.2 PR-2d-2 | Final worker-side R-1.2 sub-PR.  Bumps `noetl-executor = "0.3"`; new `src/nats/source.rs` (+312 LoC) with `NatsCommandSource` impl-ing the trait.  `CommandExecutor::execute` refactored to take the executor's `Command`.  `Worker::process_commands` driven through `source.next()` + `source.ack/nack()`.  Lossless `WorkerCommand → ExecutorCommand` translation locked in by 8 unit tests.  Observability addendum: `nats.pull` + `command.execute` spans per `observability.md` Principle 1; `execution_id` structured field on every WARN/ERROR per Principle 4 (enabled by `NatsAckHandle { message, notification }` design). | 2.0.0 (major bump from `feat!:` prefix) | [noetl/worker#6](https://github.com/noetl/worker/pull/6) |
+| CI fix | `release.yml` trigger fix (add `gh workflow run` step in `semantic-release.yml`).  Pipeline started self-healing from this point onward. | (no version bump — fix-only) | [noetl/worker#4](https://github.com/noetl/worker/pull/4) |
+| CI fix | `actions: write` + `issues: write` + `pull-requests: write` permissions in `semantic-release.yml`.  Final piece of the pipeline self-heal. | 1.1.2 (caught up the unpublished 1.1.0 + 1.1.1) | [noetl/worker#5](https://github.com/noetl/worker/pull/5) |
 
 ### Sub-PRs in flight or pending
 
-- **R-1.2 PR-2d-2 (next)** — `NatsCommandSource` (wrapping subscriber + control-plane client) implements `noetl_executor::worker::source::CommandSource 0.3.0`; `Worker::process_commands` becomes generic over the trait.  Blocked on `noetl-executor 0.3.0` reaching crates.io via [noetl/cli#35](https://github.com/noetl/cli/pull/35).
+- **R-1.2 PR-2e (next)** — Prometheus metrics harness + `/metrics` endpoint.  Counters / histograms covering claim outcome distribution, dispatch duration per tool_kind, NATS consumer lag, event-emit latency.  Satisfies `observability.md` Principle 2 (metrics over logs).  Tracked on [noetl/ai-meta#32](https://github.com/noetl/ai-meta/issues/32).
 - **Event envelope reconciliation (cross-repo)** — `WorkerEvent` ↔ server's `EventEmitRequest` ↔ executor's `ExecutorEvent` all diverge; coordinated PR series needed.  Tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30).
 
 ## Companion sub-PRs on noetl/cli
@@ -94,3 +131,4 @@ The cli + worker release cadences are independent.  Worker is currently at 1.1.0
 [worker-cp]: https://github.com/noetl/worker/blob/main/src/client/control_plane.rs
 [worker-emit]: https://github.com/noetl/worker/blob/main/src/events/emitter.rs
 [worker-case]: https://github.com/noetl/worker/blob/main/src/executor/case_evaluator.rs
+[worker-source]: https://github.com/noetl/worker/blob/main/src/nats/source.rs

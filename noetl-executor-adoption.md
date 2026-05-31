@@ -90,9 +90,13 @@ Worker-specific shapes that don't belong in the shared crate:
 
 ### Sub-PRs in flight or pending
 
-- **Event envelope reconciliation (cross-repo, PR-EE-3 will land here)** — `WorkerEvent` ↔ server `EventEmitRequest` ↔ executor `ExecutorEvent` alignment.  **PR-EE-1 landed** on noetl/cli ([#37](https://github.com/noetl/cli/pull/37), noetl-executor 0.3.1): `ExecutorEvent` enriched with optional `event_id` / `worker_id` / `meta` + `payload` serde alias.  Worker's switch (PR-EE-3) waits for server-side PR-EE-2 (Rust) + PR-EE-4 (Python) so both servers accept the new shape during the migration window.
+- **Event envelope reconciliation (cross-repo, PR-EE-3 lands here next)** — `WorkerEvent` ↔ server `EventEmitRequest` ↔ executor `ExecutorEvent` alignment.  3 of 4 PRs landed:
+  - **PR-EE-1** ✅ noetl/cli ([#37](https://github.com/noetl/cli/pull/37), noetl-executor 0.3.1): `ExecutorEvent` enriched with optional `event_id` / `worker_id` / `meta` + `payload` serde alias.
+  - **PR-EE-2** ✅ noetl/server Rust ([#6](https://github.com/noetl/server/pull/6), noetl-server 2.0.1 after pipeline-fix [#7](https://github.com/noetl/server/pull/7)): `EventRequest` renamed `name` → `event_type` with `#[serde(alias = "name")]`; `payload` accepts `context` alias; added optional `event_id` / `status` / `created_at`.  See [server-wiki event-envelope](https://github.com/noetl/server/wiki/event-envelope).
+  - **PR-EE-4** ✅ noetl/noetl Python ([#639](https://github.com/noetl/noetl/pull/639), noetl 3.0.0): `EventEmitRequest` accepts `name` / `step` / `payload` as validation aliases for `event_type` / `node_name` / `context`; `worker_id` lifted to top-level; `EventType: Literal[...]` → `str` (the Literal was already dead code — production Python uses dot-notation event types throughout).
+  - **PR-EE-3** ⏳ this repo, last step: replace `WorkerEvent` with `ExecutorEvent` re-export; sends the new wire shape.  Both servers now accept either form via aliases so the switch is safe to land any time without breaking ingestion in either direction.
+  Tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30).
 - **NATS consumer lag metric** — needs periodic poll task against JetStream consumer info API.  Follow-up from PR-2e.
-- **Event envelope reconciliation (cross-repo)** — `WorkerEvent` ↔ server's `EventEmitRequest` ↔ executor's `ExecutorEvent` all diverge; coordinated PR series needed.  Tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30).
 
 ## Companion sub-PRs on noetl/cli
 

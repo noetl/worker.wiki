@@ -16,8 +16,8 @@ The worker's twin is the [noetl CLI][cli]: same tool dispatch surface, same exec
 
 ```
 noetl-worker (this crate)
-   ├── noetl-tools = "2.8.7"        # tool registry (rhai, shell, http, duckdb, postgres, ...)
-   ├── noetl-executor = "0.2"       # shared utilities + types (condition eval, event envelope,
+   ├── noetl-tools = "2.11"         # tool registry (rhai, shell, http, duckdb, postgres, result_fetch, ...)
+   ├── noetl-executor = "0.3"       # shared utilities + types (condition eval, event envelope,
    │                                #   tool dispatch bridge; ships from the noetl/cli workspace)
    ├── async-nats = "0.38"          # JetStream consumer
    ├── reqwest = "0.12"             # HTTP client for the control plane

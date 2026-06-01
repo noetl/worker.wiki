@@ -42,6 +42,7 @@ noetl-worker (this crate)
 
 - **[noetl-executor adoption](https://github.com/noetl/worker/wiki/noetl-executor-adoption)** — what surfaces the worker imports from `noetl-executor`, what stays local, R-1.x landing history (parallels the cli's [executor-crate-architecture][cli-wiki-exec] page from the consumer side).
 - **[Release pipeline](https://github.com/noetl/worker/wiki/release-pipeline)** — semantic-release → `release-worker` flow; the GitHub-Actions safeguard gotcha and the workaround.
+- **[Worker credentials](https://github.com/noetl/worker/wiki/worker-credentials)** — `NOETL_KEYCHAIN_ENV_VARS` allow-list (5.7.0+, noetl/ai-meta#34) that lifts platform-mounted Secret env vars into the in-process keychain map for playbook `ctx.get_secret(alias)` lookups.
 
 ## Distribution channels
 

@@ -7,6 +7,7 @@
 - [noetl-executor adoption](noetl-executor-adoption)
 - [Release pipeline](release-pipeline)
 - [Worker credentials](worker-credentials)
+- [nats and mcp tool kinds](nats-mcp-tool-kinds)
 
 ### Related repos
 

@@ -9,6 +9,10 @@
 - [Worker credentials](worker-credentials)
 - [nats and mcp tool kinds](nats-mcp-tool-kinds)
 
+### Operations
+
+- [Deployment specification](deployment-specification)
+
 ### Related repos
 
 - [noetl/cli wiki](https://github.com/noetl/cli/wiki)

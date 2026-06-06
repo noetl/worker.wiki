@@ -215,6 +215,53 @@ cert/key/CA are mounted from a K8s `Secret`; the manifests live in
 blocks the pod in `Init`.  It needs the client cert (mTLS curl) or a non-mTLS
 health path (parallels the server's mTLS `httpGet`-probe caveat).
 
+### Sealed credential delivery (Phase 5c)
+
+Secrets Wallet Phase 5c
+([noetl/worker#58](https://github.com/noetl/worker/pull/58), tracks
+[noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61)) — defense in
+depth on top of the Phase-4 mTLS transport.  mTLS encrypts the *wire*; sealing
+encrypts the *credential payload* to a key only this worker holds.  The
+cleartext exists only briefly inside the worker process after unseal; never on
+the wire, never in the server's HTTP response body.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SEALED_CREDENTIALS` | `false` | when sealing | Master toggle.  When `true` / `1` / `yes` and `WORKER_ID` is set, the worker calls `GET /api/credentials/{alias}/sealed?worker_id=<WORKER_ID>` instead of the plaintext path.  The server (v2.32.0 + the Phase-5b endpoint, server#109) seals the response to the X25519 public key this worker registered on `POST /api/worker/pool/register`. |
+
+**Wire shape.**  The worker generates a long-lived X25519 keypair once at
+startup, includes the base64 public half in its register payload's `runtime`
+JSON blob:
+
+```json
+{
+  "name": "<WORKER_ID>",
+  "component_type": "worker_pool",
+  "runtime": { "kind": "rust", "worker_public_key": "<base64-32-byte-x25519-pub>" },
+  "status": "ready",
+  ...
+}
+```
+
+The private half stays in-process for the worker's lifetime — only the public
+half ever leaves.  The server-side
+[deployment-specification § Sealed credential delivery](https://github.com/noetl/server/wiki/deployment-specification)
+describes the endpoint shape; the wire envelope is
+`{alg, v, eph_pub (b64), ciphertext (b64)}` carried by the same `noetl_sealed`
+algorithm constant on both sides
+(`x25519-hkdf-sha256-chacha20-poly1305`, `v=1`).
+
+**Zeroize.**  After the auth-alias resolver has injected the resolved fields
+into the tool config, the worker `zeroize`s the string values in the
+intermediate `credential.data` map so an OOM core dump or a debugger snoop
+on the worker pod can't recover the secret from the post-dispatch heap.
+
+**Sealing requires a worker name on the server side.**  The server looks up
+`worker_public_key` by the `name` (`kind=worker_pool`) of the runtime row.
+Workers identify themselves at register time with `WORKER_ID`, so that env
+var is required for sealing to work; absent → the wrapper logs a WARN and
+falls back to the plaintext path.
+
 ### NATS
 
 | Variable | Default | Required | Why |

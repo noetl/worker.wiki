@@ -185,7 +185,35 @@ All env vars the binary reads at startup or runtime, with the
 
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
-| `NOETL_SERVER_URL` | (built-in fallback, typically `http://noetl.noetl.svc:8082`) | yes | Initial default URL for the noetl-server HTTP API.  **Note**: as of [noetl/worker#41](https://github.com/noetl/worker/pull/41) the per-command `server_url` from the NATS notification overrides this at runtime, so a worker that picks up a command published by a different server replica (or by the Rust server vs Python server) will correctly route lifecycle events back to the publishing server. |
+| `NOETL_SERVER_URL` | (built-in fallback, typically `http://noetl.noetl.svc:8082`) | yes | Initial default URL for the noetl-server HTTP API.  **Note**: as of [noetl/worker#41](https://github.com/noetl/worker/pull/41) the per-command `server_url` from the NATS notification overrides this at runtime, so a worker that picks up a command published by a different server replica (or by the Rust server vs Python server) will correctly route lifecycle events back to the publishing server.  Use an `https://` URL when the server's TLS listener is on (see Transport security below). |
+
+### Transport security (mTLS client)
+
+Secrets Wallet Phase 4b ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),
+[noetl/worker#56](https://github.com/noetl/worker/pull/56)) — the worker half of
+the mTLS transport the server opts into in Phase 4a
+([noetl/server#103](https://github.com/noetl/server/pull/103), `NOETL_TLS_*`).
+The worker's control-plane HTTP client (credential fetch, command claims, event
+posts) speaks **plain HTTP by default**; the env below makes it present a client
+certificate so the worker→server credential channel is authenticated +
+encrypted (the resolved secret no longer travels plaintext on the wire).
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_TLS_CLIENT_CERT` | — | with `NOETL_TLS_CLIENT_KEY` | PEM client-certificate-chain path (the **mTLS identity** the worker presents).  Both cert + key together, or neither (setting one is a fail-fast misconfig). |
+| `NOETL_TLS_CLIENT_KEY` | — | with `NOETL_TLS_CLIENT_CERT` | PEM private-key path for the identity cert.  Never logged. |
+| `NOETL_TLS_CA` | — | for a private-CA server | PEM CA-bundle path the worker adds as a trust root when verifying the server's certificate.  Needed when the server cert is signed by an internal CA rather than a public root.  Independent of the identity (a publicly-trusted server needs none). |
+
+Built on the **rustls-tls** reqwest backend the worker already uses
+(`reqwest::Identity::from_pem` + `Certificate::from_pem_bundle`).  Set
+`NOETL_SERVER_URL` to the server's `https://` URL when these are on.  The
+cert/key/CA are mounted from a K8s `Secret`; the manifests live in
+[noetl/ops](https://github.com/noetl/ops).
+
+**Init-container caveat (Phase 4c):** the `wait-for-api` init container curls
+`/api/health` over plain HTTP — against an mTLS server it can't complete and
+blocks the pod in `Init`.  It needs the client cert (mTLS curl) or a non-mTLS
+health path (parallels the server's mTLS `httpGet`-probe caveat).
 
 ### NATS
 

@@ -106,7 +106,9 @@ The worker honours both shapes, in this order of preference:
    - Missing alias (server 404) → `Credential alias '<name>' not
      found in keychain` rather than the cryptic
      `expected struct AuthConfig` serde mismatch the worker used to
-     surface.
+     surface.  This — and every other terminal resolution failure —
+     now emits a terminal `call.error` so the execution fails cleanly;
+     see [Pre-dispatch failure handling](#pre-dispatch-failure-handling--terminal-vs-retryable) below.
 
 The alias-string shape is what Python playbooks have used since
 before the noetl-tools `AuthConfig` struct existed.  The Rust
@@ -127,6 +129,55 @@ Parsing tolerates:
 - **Empty entries** — `"A,,B,"` parses to `{A, B}`.
 - **Allow-listed but unset** env vars — silently skipped.  An operator can stage rollouts (define the allow-list ahead of mounting the Secret, or vice versa) without startup spam.
 - **Empty string values** — rejected.  Distinguishing "unset" from "set to empty string" is a common deployment-time surprise; both shapes are skipped.  Otherwise a Secret with a blank field would silently authenticate as an empty token, which is worse than failing closed.
+
+## Pre-dispatch failure handling — terminal vs retryable
+
+Credential-alias resolution runs **before** the tool dispatch
+(`src/executor/command.rs` → `super::auth_alias::resolve_auth_alias`).
+A failure here used to early-return without emitting any lifecycle
+event: the worker logged `Command execution failed` and dropped the
+error, so the execution sat at `command.started` forever and
+`noetl status` showed it `RUNNING` indefinitely.  Shipped in
+noetl-worker 5.15.1; closes
+[noetl/ai-meta#78](https://github.com/noetl/ai-meta/issues/78).
+
+The worker now **classifies** every pre-dispatch failure and emits a
+terminal `call.error` + `command.failed` for the terminal ones, so the
+execution reaches a FAILED state and clears instead of hanging.  The
+classification is a typed error (`CredentialResolutionError`), not a
+string match on the message:
+
+| Failure | Classification | What the worker does |
+|---|---|---|
+| Keychain returns a clean **404** (alias not bound) | terminal (`AliasNotFound`) | emit `call.error` → FAILED |
+| Keychain returns a deterministic error status — **400 / 401 / 403 / 500** (incl. `500 "Decryption failed: aead::Error"`) | terminal (`Invalid`) | emit `call.error` → FAILED |
+| Resolved credential has an **unsupported type** or malformed shape (e.g. non-numeric `db_port`) | terminal (`Invalid`) | emit `call.error` → FAILED |
+| **Malformed tool config** (serde deserialization fails) | terminal | emit `call.error` → FAILED |
+| Keychain HTTP call is a **transient** transport error (connection refused / timeout) or a retryable status (**408 / 429 / 502 / 503 / 504**) | retryable (`Transient`) | no terminal event — leave the command path's retry/redelivery to run |
+
+The terminal-vs-retryable split is deliberate: a 404 / 400 / decryption
+500 / malformed config will produce the same failure on every retry, so
+failing the execution cleanly with a clear `call.error` is the correct
+outcome.  A 503 / connection-refused / timeout is a transient infra
+condition where a later attempt may reach a healthy keychain, so the
+worker keeps the command retryable.
+
+A retryable failure is escalated to terminal once the command's attempt
+counter reaches `MAX_PREDISPATCH_ATTEMPTS` (3) — an unreachable keychain
+can't hang the execution forever.
+
+The HTTP status is surfaced from the credential-fetch path as a typed
+`CredentialHttpError` (carrying the numeric status) so the classifier in
+`auth_alias::classify_fetch_error` decides retryability by status code
+rather than by parsing the formatted error string.
+
+> **Live repro (noetl/ai-meta#78):** the `test/postgres` fixture's
+> `start` step references `auth: "pg_noetl_k8s"`.  That alias's
+> credential record exists but its stored ciphertext can't be decrypted
+> server-side, so `GET /api/credentials/pg_noetl_k8s` returns
+> `500 {"error":"Decryption failed: aead::Error"}`.  Before the fix the
+> execution hung at `command.started`; after it, the step emits
+> `call.error` and the execution fails cleanly.
 
 ## Observability
 
@@ -156,7 +207,9 @@ The Phase C2 kind validation rig (`automation/development/generate-flight-tls.sh
 
 ## Source
 
-- [`src/executor/command.rs`](https://github.com/noetl/worker/blob/main/src/executor/command.rs) — `KEYCHAIN_ENV_ALLOWLIST_VAR` const, `load_keychain_env_allowlist()` helper, `CommandExecutor::keychain_env` field, per-command `ctx.set_secret(...)` seed loop.
+- [`src/executor/command.rs`](https://github.com/noetl/worker/blob/main/src/executor/command.rs) — `KEYCHAIN_ENV_ALLOWLIST_VAR` const, `load_keychain_env_allowlist()` helper, `CommandExecutor::keychain_env` field, per-command `ctx.set_secret(...)` seed loop; `MAX_PREDISPATCH_ATTEMPTS` const + `CommandExecutor::handle_predispatch_failure` (the terminal-vs-retryable emission path).
+- [`src/executor/auth_alias.rs`](https://github.com/noetl/worker/blob/main/src/executor/auth_alias.rs) — `CredentialResolutionError` (the typed terminal/retryable classification), `classify_fetch_error` + `is_retryable_status`.
+- [`src/client/control_plane.rs`](https://github.com/noetl/worker/blob/main/src/client/control_plane.rs) — `CredentialHttpError` (carries the HTTP status so the classifier decides retryability by code, not by string-matching).
 
 ## Related
 

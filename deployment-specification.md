@@ -306,6 +306,12 @@ not in this allowlist.
 | `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Set to `noetl_worker=debug` for targeted debugging. |
 | `NOETL_IPC_CACHE_BUDGET_BYTES` | `268435456` (256 MB) | no | Arrow IPC shared-memory cache budget for same-node zero-copy reads.  Tune up only when working sets exceed 256 MB; cap pod memory limit accordingly. |
 
+### Event result staging (results-by-reference)
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES` | `102400` (100 KB) | no | Inline budget for a tool result's serialised context on the `call.done` event.  A result **within** budget goes inline (`{status, context}`); a result **over** budget is staged in the durable result store (`noetl.result_store`) + the shm cache, and the event carries a `{data:{_ref}}` placeholder + a `reference` block instead — keeping the event log lean.  The server orchestrator resolves those references when driving state (`hydrate_result_references`, [noetl/server#197](https://github.com/noetl/server/pull/197)).  Lower it to push more results through the reference path (ops tuning, or forcing the path in kind validation — `=256` was used to validate every PFT result by reference); raise it to keep more results inline.  Read per-result in `src/executor/command.rs::inline_context_max_bytes`. |
+
 ## Secrets handling
 
 Same shape as the server:

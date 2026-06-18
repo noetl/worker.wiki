@@ -89,7 +89,7 @@ playbook dispatch.
 | Resource | Request | Limit | Notes |
 | :-: | :-: | :-: | :-- |
 | CPU | 100m | 500m | Per-replica; CPU-bound only during tool execution (Python eval, JSON transforms).  Idle workers consume <5m. |
-| Memory | 128Mi | 256Mi | Dominated by the Arrow IPC cache budget (`NOETL_IPC_CACHE_BUDGET_BYTES`, default 256 MB → cap memory at 384Mi if you raise that). |
+| Memory | 128Mi | 768Mi | The limit must cover the memory-backed `/dev/shm` tmpfs (charged to the pod cgroup, sized to the Arrow IPC cache budget — see [Shared memory](#shared-memory-devshm) below) **plus** the worker RSS. With the 256 MB cache budget the `/dev/shm` tmpfs is 320Mi, so the limit is 768Mi (320Mi shm + worker RSS headroom). |
 | Ephemeral storage | 100Mi | 500Mi | Tool execution scratch (Python eval temp dirs). |
 
 `WORKER_MAX_CONCURRENT` (default `1`) governs how many commands a
@@ -97,6 +97,57 @@ single worker pod processes in parallel.  Stay at `1` unless the
 pool's tools are I/O-bound (HTTP fetches dominated by external
 latency); CPU-bound tools should scale out via more replicas, not
 more concurrency per pod.
+
+### Shared memory (`/dev/shm`)
+
+**Required: a memory-backed `/dev/shm` sized to exceed the Arrow IPC
+cache budget.**
+
+The worker allocates one Arrow IPC shared-memory cache per process at
+init (`ArrowIpcSharedMemoryCache::new()`, budget
+`NOETL_IPC_CACHE_BUDGET_BYTES`, default 256 MB). The cache stages
+`call.done` results that exceed the broker's 100 KB inline budget into
+POSIX shared-memory regions backed by `/dev/shm` (via the
+`shared_memory` crate's `shm_open`+`ftruncate`+`mmap`).
+
+The Kubernetes container-runtime default for `/dev/shm` is a **64 MiB**
+tmpfs. When the cache writes past 64 MiB the store page-faults against
+the full tmpfs and the kernel delivers **SIGBUS** — the worker dies
+with exit code **135** and crash-loops. Mount a memory-backed
+`emptyDir` at `/dev/shm` sized above the cache budget:
+
+```yaml
+spec:
+  containers:
+    - name: noetl-worker
+      env:
+        - name: NOETL_IPC_CACHE_BUDGET_BYTES
+          value: "268435456"   # 256 MiB — pin next to sizeLimit below
+      volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm
+      resources:
+        limits:
+          memory: "768Mi"      # >= sizeLimit + worker RSS
+  volumes:
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 320Mi        # >= NOETL_IPC_CACHE_BUDGET_BYTES + headroom
+```
+
+Three values move together and must stay coherent:
+
+| Value | Constraint |
+| :-- | :-- |
+| `NOETL_IPC_CACHE_BUDGET_BYTES` | the cache budget (256 MiB default) |
+| `/dev/shm` `emptyDir` `sizeLimit` | `>` the budget (320Mi = budget + 64Mi headroom for tmpfs page rounding) |
+| container memory **limit** | `>` `sizeLimit` + worker RSS (768Mi); the tmpfs is charged to the pod cgroup |
+
+If you raise the cache budget, raise the `sizeLimit` and the memory
+limit in lockstep. The committed manifests wiring this up live in
+[`noetl/ops` `ci/manifests/noetl/worker-*.yaml`](https://github.com/noetl/ops/tree/main/ci/manifests/noetl)
+(fixed in [ops#193](https://github.com/noetl/ops/pull/193)).
 
 ## Health probes
 
@@ -304,7 +355,7 @@ not in this allowlist.
 | :-- | :-- | :-: | :-- |
 | `HOSTNAME` | (set by container runtime) | — | Fallback for snowflake node-id derivation. |
 | `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Set to `noetl_worker=debug` for targeted debugging. |
-| `NOETL_IPC_CACHE_BUDGET_BYTES` | `268435456` (256 MB) | no | Arrow IPC shared-memory cache budget for same-node zero-copy reads.  Tune up only when working sets exceed 256 MB; cap pod memory limit accordingly. |
+| `NOETL_IPC_CACHE_BUDGET_BYTES` | `268435456` (256 MB) | no | Arrow IPC shared-memory cache budget for same-node zero-copy reads.  **The pod's `/dev/shm` must be a memory-backed tmpfs sized above this value, or the worker SIGBUSes (exit 135) when the cache fills past the 64 MiB k8s default — see [Shared memory](#shared-memory-devshm).**  Tune up only when working sets exceed 256 MB; raise the `/dev/shm` `sizeLimit` and the pod memory limit in lockstep. |
 
 ### Event result staging (results-by-reference)
 

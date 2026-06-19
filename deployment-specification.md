@@ -386,6 +386,27 @@ Identity, etc.).
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Surface includes NATS pull rate, command claim outcomes, tool
   dispatch durations per tool kind, result-store PUT latency.
+- **JetStream consumer lag** (`noetl_worker_nats_consumer_pending`
+  + `noetl_worker_nats_consumer_ack_pending`, labelled
+  `{stream, consumer}`): a periodic lag poller queries JetStream
+  consumer info on an independent task and sets these gauges.  It
+  covers the command consumer always, **and** the materializer
+  consumer (`{stream="noetl_events", consumer="noetl_materializer"}`)
+  whenever `NOETL_MATERIALIZER_ENABLED=true`.  The latter is the
+  earliest signal that, under the server's
+  `NOETL_EVENT_INGEST_PUBLISH_ONLY` gate, published events are piling
+  up un-materialized — it climbs even when the materializer loop
+  itself has stalled or died (the loop can't report its own lag; the
+  independent poller can).  It is the metric the CQRS flip guardrail
+  alerts read (see
+  [noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103)
+  and the ops runbook `noetl-cqrs-publish-only-flip.md`).
+- **Materializer counters**:
+  `noetl_worker_materializer_drained_total` /
+  `_projected_total` / `_duplicates_total` / `_acked_total` /
+  `_project_errors_total` + `_cycle_duration_seconds` — the
+  ack-after-materialize loop's throughput + the no-loss redelivery
+  surface (`project_errors` = a batch left un-acked to redeliver).
 - **Tracing**: `tracing` spans on every NATS message, every tool
   dispatch.  `execution_id` is a span field.
 - **Logs**: structured JSON via `tracing-subscriber`.

@@ -407,6 +407,16 @@ Identity, etc.).
   `_project_errors_total` + `_cycle_duration_seconds` — the
   ack-after-materialize loop's throughput + the no-loss redelivery
   surface (`project_errors` = a batch left un-acked to redeliver).
+- **Scrape path** (the metrics above only guard the flip if something
+  scrapes them): the `:9090/metrics` port is exposed by a headless
+  `*-metrics` Service per pool.  On the **kind** dev cluster a
+  VictoriaMetrics `VMServiceScrape` selects them; on **prod (GKE)** the
+  cluster runs **Google Managed Prometheus**, which does NOT honor
+  `prometheus.io/scrape` annotations — the worker pods are scraped by a
+  GMP `PodMonitoring` (`ci/manifests/noetl/gmp/podmonitoring-noetl.yaml`,
+  ops wiki [Production monitoring (GMP)](https://github.com/noetl/ops/wiki/monitoring-gmp)).
+  Without that object the lag gauge + materializer counters never reach
+  Managed Prometheus and the CQRS flip guardrail is blind.
 - **Tracing**: `tracing` spans on every NATS message, every tool
   dispatch.  `execution_id` is a span field.
 - **Logs**: structured JSON via `tracing-subscriber`.

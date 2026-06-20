@@ -363,6 +363,35 @@ not in this allowlist.
 | :-- | :-- | :-: | :-- |
 | `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES` | `102400` (100 KB) | no | Inline budget for a tool result's serialised context on the `call.done` event.  A result **within** budget goes inline (`{status, context}`); a result **over** budget is staged in the durable result store (`noetl.result_store`) + the shm cache, and the event carries a `{data:{_ref}}` placeholder + a `reference` block instead — keeping the event log lean.  The server orchestrator resolves those references when driving state (`hydrate_result_references`, [noetl/server#197](https://github.com/noetl/server/pull/197)).  Lower it to push more results through the reference path (ops tuning, or forcing the path in kind validation — `=256` was used to validate every PFT result by reference); raise it to keep more results inline.  Read per-result in `src/executor/command.rs::inline_context_max_bytes`. |
 
+### Off-server state builder shadow (RFC #115 Phase 4)
+
+System worker pool only.  The off-server state builder reconstructs orchestrator
+`WorkflowState` from the **`noetl_events` WAL** (not the materialized
+`noetl.event` table), walking the one-level `prev_event_id` chain and caching the
+built spine keyed by the immutable chain head
+([noetl/ai-meta#115](https://github.com/noetl/ai-meta/issues/115) Phase 4).  The
+**shadow loop** is observation-only — it proves on the running cluster that the
+builder reads the WAL with **zero `noetl.event` scans** and that the chain-walk +
+pool-side cache (hit / incremental tail-advance / cold-rebuild) behave, **without
+touching the drive**.  The drive cutover that makes the drive consume this
+builder's state is staged behind the server's `NOETL_STATE_BUILDER=offserver`.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_STATE_BUILDER_SHADOW` | unset (off) | no | Truthy (`1`/`true`/`yes`/`on`) spawns the off-server state-builder **shadow** loop (system pool).  It opens its own **ephemeral `DeliverAll`/`AckNone`** pull consumer on `noetl_events` (never the materializer's durable `noetl_materializer` consumer), replays the retained WAL into a pool-side per-execution chain index, and exercises the chain walk + cache, emitting the `state_builder` metrics below.  Observation-only — no drive impact; safe to leave on for monitoring.  Default off → every other worker unaffected. |
+| `NOETL_STATE_BUILDER_STREAM` | `noetl_events` | no | The JetStream WAL stream the shadow drains.  Mirror of the materializer's `NOETL_MATERIALIZER_STREAM`; only override when the stream is renamed. |
+| `NOETL_STATE_BUILDER_BATCH` | `200` | no | Bounded pull batch (clamped 1–1000). |
+| `NOETL_STATE_BUILDER_TIMEOUT_MS` | `2000` | no | Pull-batch expiry wait. |
+| `NOETL_STATE_BUILDER_IDLE_SLEEP_MS` | `500` | no | Sleep when a drain comes back empty (keeps the idle loop off the CPU). |
+
+**State-builder metrics** (`:9090/metrics`):
+`noetl_worker_state_builder_wal_events_total` (events consumed from the WAL — the
+WAL-read proof, RFC tenet 5) · `noetl_worker_state_builder_event_scans_total`
+(`noetl.event` scans the builder issued — the **no-scan proof**, RFC tenet 3;
+stays **0**) · `noetl_worker_state_builder_builds_total{outcome=cache_hit|incremental|cold_rebuild|incomplete}`
+(cache effectiveness + correctness) · `noetl_worker_state_builder_chain_hops`
+(chain-walk depth per cold rebuild).
+
 ## Secrets handling
 
 Same shape as the server:

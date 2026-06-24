@@ -154,9 +154,21 @@ limit in lockstep. The committed manifests wiring this up live in
 | Probe | Path | Initial delay | Period | Failure threshold | Effect |
 | :-- | :-- | --: | --: | --: | :-- |
 | Liveness | `/healthz` | 10s | 10s | 3 | Pod restart |
-| Readiness | `/readyz` | 5s | 5s | 3 | Removed from Service endpoints (only relevant if the metrics port is fronted by a Service) |
+| Readiness | `/readyz` | 3s | 3s | 20 | Removed from Service endpoints / rollout blocked until warm |
 
-`/readyz` confirms NATS connection + heartbeat path is live.
+`/healthz` returns 200 whenever the process is responding (it does not check
+upstream NATS / control plane — those have their own failure modes the
+heartbeat covers), so a slow warmup never trips a liveness restart.
+
+`/readyz` (noetl/ai-meta#130) returns **503 `warming`** during boot and **200
+`ready`** once boot warmup has completed — on the drive pool that means the
+`system/orchestrate` wasm module is Cranelift-compiled + cached (the
+`noetl_worker_ready` gauge flips `0`→`1`).  Gating readiness on warmup hides the
+one-time ~1.5s compile (the cold-start, ~99% `Module::new`) from the first real
+request: Kubernetes only routes / completes a rollout once `worker_ready=1`.
+The warmup also completes **before** the pull loop starts claiming, so the first
+orchestration is warm even where the probe is not wired (e.g. the metrics port
+is not fronted by a Service).
 
 ## NATS layout
 
@@ -396,6 +408,27 @@ WAL-read proof, RFC tenet 5) · `noetl_worker_state_builder_event_scans_total`
 stays **0**) · `noetl_worker_state_builder_builds_total{outcome=cache_hit|incremental|cold_rebuild|incomplete}`
 (cache effectiveness + correctness) · `noetl_worker_state_builder_chain_hops`
 (chain-walk depth per cold rebuild).
+
+### Cold-start plug-in warmup ([noetl/ai-meta#130](https://github.com/noetl/ai-meta/issues/130))
+
+The off-server orchestrate drive runs the `system/orchestrate` wasm module via
+wasmtime.  On the **first** dispatch after a fresh pod start the module is
+fetched from the server catalog and **Cranelift-JIT-compiled** (`Module::new`)
+before it is cached by digest — a one-time ~1.5s cost (≈99% compile, ≈1% fetch
+of the ~1.6MB module) that the subsequent warm hops do not pay.  Boot warmup
+compiles the module **once at startup, behind the `/readyz` gate**, so the first
+real drive is a cache hit.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_WARM_ORCHESTRATE_PLUGIN` | auto (drive pool) | no | Force boot-time compile of `system/orchestrate@1` on/off (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).  **Unset** it defaults to the pool that actually drives orchestrate — the system pool, detected by running the off-server state-builder drain (`NOETL_STATE_BUILDER` set) or the CQRS materializer (`NOETL_MATERIALIZER_ENABLED`).  A leaf tool pool never receives `system/orchestrate`, so it does not warm (no wasted startup/RAM).  The warmup runs **before** the pull loop claims, so the first orchestration is warm even when `/readyz` is not wired; failure is non-fatal (the first dispatch lazy-loads). |
+
+**Warmup metrics** (`:9090/metrics`):
+`noetl_worker_plugin_load_seconds{phase="fetch"|"compile"}` (the cold-start
+attribution — `compile` is the dominant phase) ·
+`noetl_worker_plugin_warm_total{outcome="warmed"|"skipped"|"error"}` (boot
+warmup outcome) · `noetl_worker_ready` (0 while warming, 1 once warm — the
+`/readyz` source of truth).
 
 ## Secrets handling
 

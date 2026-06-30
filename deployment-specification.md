@@ -441,6 +441,7 @@ Default off → not spawned (true no-op). Instant rollback = unset `NOETL_STATE_
 | `NOETL_STATE_SHARD_EXTRACTED_BUDGET` | `4096` | no | Byte cap on the inline `extracted` snippet kept per event (the slim-chain memory lever). The authoritative body is always re-fetchable by the `result_ref` URN. |
 | `NOETL_STATE_SHARD_MAX_OPEN` | `8192` | no | Resident open-shard ceiling — evict least-recently-active open shards beyond this. The abandoned-execution backstop; the writer must never itself OOM. |
 | `NOETL_STATE_SHARD_OPEN_TTL_SECS` | `3600` | no | Idle sweep: an open shard untouched this long (wedged / never-terminal execution) is evicted. |
+| `NOETL_STATE_SHARD_OPEN_MIN_INTERVAL_SECS` | `30` | no | Min interval between **open**-shard rewrites per execution (RFC §4.3 cadence / write-amplification throttle). The open shard rewrites to the same object key, which object stores rate-limit (~1 mutation/s/object); without this an execution spanning many drain cycles amplifies into HTTP 429s. The terminal **sealed** write (distinct key) is never throttled. |
 
 Cell placement reuses the result tier's `NOETL_RESULT_CELL_ENV` / `_REGION` /
 `NOETL_RESULT_CELL` / `NOETL_RESULT_SHARD_COUNT` so a state shard lands in the same

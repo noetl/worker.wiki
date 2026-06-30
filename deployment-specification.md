@@ -410,6 +410,53 @@ stays **0**) · `noetl_worker_state_builder_builds_total{outcome=cache_hit|incre
 (cache effectiveness + correctness) · `noetl_worker_state_builder_chain_hops`
 (chain-walk depth per cold rebuild).
 
+### Object-store state-shard writer ([noetl/ai-meta#166](https://github.com/noetl/ai-meta/issues/166) Phase 2 — shadow)
+
+The write-side sibling of the #104 result materializer: a **third** read-model
+projector off the `noetl_events` WAL (durable consumer `noetl_state_materializer`,
+self-ensured at startup) that projects each execution's **slim event-chain**
+(`event_id`, `prev_event_id`, `event_type`, `node_name`, `status`, the #104
+`result_ref` URN, a bounded `extracted` block) into a per-execution Arrow **Feather**
+shard on object store at `…/shard=sNNNN/.../execution=<eid>/state/<open|sealed>.feather`
+(co-located with the same execution's result bytes via the shared FNV-1a `shard_key`).
+Append-while-live, **seal-on-terminal**. **SHADOW**: nothing reads the shards yet
+(Phase 3 is cold-load-on-miss); the drive still serves from the Phase-1 bounded
+in-memory index, so the writer is output-neutral.
+
+**READ-ONLY w.r.t. `noetl.*`** (object PUT only — preserves the #103 sole-writer);
+never fails an event (errors counted + WARN-logged with `execution_id`, batch acked,
+idempotent key → safe redelivery); bounded by terminal eviction + idle-TTL sweep +
+a max-open ceiling so it never reproduces the unbounded Phase-1 index it complements.
+Default off → not spawned (true no-op). Instant rollback = unset `NOETL_STATE_SHARD_WRITE`.
+
+| Variable | Default | Required | Purpose |
+| :-- | :-- | :-- | :-- |
+| `NOETL_STATE_SHARD_WRITE` | `false` | no | Master toggle (**system pool only**). Truthy (`1`/`true`/`yes`/`on`) spawns the shadow state-shard writer. Default off → not spawned. |
+| `NOETL_STATE_SHARD_CONSUMER` | `noetl_state_materializer` | no | Durable pull-consumer name on `noetl_events`. Self-ensured (idempotent `create_consumer`) so no server release is required. |
+| `NOETL_STATE_SHARD_STREAM` | `noetl_events` | no | The WAL stream drained. Override only if the stream is renamed. |
+| `NOETL_STATE_SHARD_BATCH` | `200` | no | Bounded pull batch (clamped 1–1000). |
+| `NOETL_STATE_SHARD_TIMEOUT_MS` | `2000` | no | Pull-batch expiry wait. |
+| `NOETL_STATE_SHARD_IDLE_SLEEP_MS` | `500` | no | Sleep when a drain returns empty (also runs the idle sweep). |
+| `NOETL_STATE_SHARD_ERROR_BACKOFF_MS` | `2000` | no | Backoff after a drain error. |
+| `NOETL_STATE_SHARD_EXTRACTED_BUDGET` | `4096` | no | Byte cap on the inline `extracted` snippet kept per event (the slim-chain memory lever). The authoritative body is always re-fetchable by the `result_ref` URN. |
+| `NOETL_STATE_SHARD_MAX_OPEN` | `8192` | no | Resident open-shard ceiling — evict least-recently-active open shards beyond this. The abandoned-execution backstop; the writer must never itself OOM. |
+| `NOETL_STATE_SHARD_OPEN_TTL_SECS` | `3600` | no | Idle sweep: an open shard untouched this long (wedged / never-terminal execution) is evicted. |
+
+Cell placement reuses the result tier's `NOETL_RESULT_CELL_ENV` / `_REGION` /
+`NOETL_RESULT_CELL` / `NOETL_RESULT_SHARD_COUNT` so a state shard lands in the same
+cell + `s{fnv:04}` folder as that execution's result bytes.
+
+**State-materializer metrics** (`:9090/metrics`):
+`noetl_worker_state_materializer_drained_total` ·
+`…_rows_total` (slim rows projected) ·
+`…_shards_written_total{seal=open|sealed}` ·
+`…_shard_bytes_total` ·
+`…_errors_total` (encode/write failures — never fails an event) ·
+`…_evicted_total{reason=idle|max_open}` ·
+`…_open_shards` (resident working set, `O(live executions)`) ·
+`…_cycle_duration_seconds`. Writer lag rides
+`noetl_worker_nats_consumer_pending{consumer="noetl_state_materializer"}`.
+
 ### Cold-start plug-in warmup ([noetl/ai-meta#130](https://github.com/noetl/ai-meta/issues/130))
 
 The off-server orchestrate drive runs the `system/orchestrate` wasm module via

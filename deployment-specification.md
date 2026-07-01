@@ -416,12 +416,16 @@ The write-side sibling of the #104 result materializer: a **third** read-model
 projector off the `noetl_events` WAL (durable consumer `noetl_state_materializer`,
 self-ensured at startup) that projects each execution's **slim event-chain**
 (`event_id`, `prev_event_id`, `event_type`, `node_name`, `status`, the #104
-`result_ref` URN, a bounded `extracted` block) into a per-execution Arrow **Feather**
-shard on object store at `…/shard=sNNNN/.../execution=<eid>/state/<open|sealed>.feather`
-(co-located with the same execution's result bytes via the shared FNV-1a `shard_key`).
-Append-while-live, **seal-on-terminal**. **SHADOW**: nothing reads the shards yet
-(Phase 3 is cold-load-on-miss); the drive still serves from the Phase-1 bounded
-in-memory index, so the writer is output-neutral.
+`result_ref` URN, a bounded `extracted` block, **and a `payload` column** — the
+verbatim `shard_chain_payload` (slim projection + `prev_event_id`) the Phase-3
+cold-load reader reconstructs a byte-equivalent chain from) into a per-execution
+Arrow **Feather** shard on object store at
+`…/shard=sNNNN/.../execution=<eid>/state/<open|sealed>.feather` (co-located with
+the same execution's result bytes via the shared FNV-1a `shard_key`).
+Append-while-live, **seal-on-terminal**. Written by the shadow writer; **read** by
+the Phase-3 cold-load path (below) when `NOETL_STATE_SHARD_READ` is on — otherwise
+the drive serves from the Phase-1 bounded in-memory index and the writer is
+output-neutral.
 
 **READ-ONLY w.r.t. `noetl.*`** (object PUT only — preserves the #103 sole-writer);
 never fails an event (errors counted + WARN-logged with `execution_id`, batch acked,
@@ -457,6 +461,58 @@ cell + `s{fnv:04}` folder as that execution's result bytes.
 `…_open_shards` (resident working set, `O(live executions)`) ·
 `…_cycle_duration_seconds`. Writer lag rides
 `noetl_worker_nats_consumer_pending{consumer="noetl_state_materializer"}`.
+
+### Object-store state-shard cold-load ([noetl/ai-meta#166](https://github.com/noetl/ai-meta/issues/166) Phase 3)
+
+The **read side** that makes the Phase-1 bounded index cheap: on an off-server
+drive **cache miss** (the execution's chain was evicted by TTL/byte pressure, or
+this pod never indexed it), the drive cold-loads the execution's state by reading
+the Phase-2 Feather **state shard** from object store — one keyed
+`GET /api/internal/objects/{key}` (~tens of ms) — instead of replaying the retained
+`noetl_events` WAL (a scan of up to the whole 24h window, bounded to the
+`rehydrate` deadline). The shard's `payload` column carries the **verbatim**
+`shard_chain_payload` per event, so the reconstructed `WalEventIndex` chain is
+**byte-equivalent** to the WAL-replay / in-memory path **by construction** (same
+payload → same `apply` → same spine → same drive commands). The drive makes
+routing decisions (`next.arcs`, `when`, loop counters, fan-in) from this spine, so
+byte-equivalence is the correctness bar.
+
+Correctness never depends on the shard alone (belt-and-suspenders):
+- **No shard** (never written / GC'd) → `object_get` 404 → fall back to the WAL
+  replay (unchanged).
+- **Stale open shard** (writer cadence lags the WAL tip) → the reconstructed chain
+  can't reach `expected_head` → the `advance_to` staleness guard returns
+  `Incomplete` → fall back to the WAL replay, which supplies the tail.
+- **`NOETL_STATE_SHARD_READ_VERIFY`** dual-build guard → after a shard build
+  serves, also run the WAL replay and byte-compare the two spines; on any
+  divergence increment `state_equivalence_mismatch_total` and serve the WAL build.
+  Never serves divergent state.
+
+Read-only w.r.t. object store + `noetl.*`. Byte-equivalence assumes the slim index
+(`NOETL_STATE_INDEX_SLIM=on`, the prod default): with slim off the shard stores the
+slim projection while the WAL stores the full envelope — still output-equivalent to
+the drive, but not byte-identical. Default off → the miss path is byte-identical to
+today's WAL replay. Instant rollback = unset `NOETL_STATE_SHARD_READ`.
+
+| Variable | Default | Required | Purpose |
+| :-- | :-- | :-- | :-- |
+| `NOETL_STATE_SHARD_READ` | `false` | no | Master toggle (**system pool only**). Truthy spawns nothing — it gates the cold-load on the drive miss path. On → try the shard before the WAL replay; off → WAL replay only (byte-identical to today). |
+| `NOETL_STATE_SHARD_READ_VERIFY` | `false` | no | Equivalence dual-build guard — after a shard build serves, also run the WAL replay and byte-compare. A validation/canary knob: it pays BOTH reads (no latency win), used to prove `state_equivalence_mismatch_total == 0` on kind + a prod canary, then turned off. |
+
+The reader resolves the shard object key deterministically — tenant/project default
+to `default/default` (the worker mints result URNs with no tenant/project), the
+folder shard + cell come from the same `NOETL_RESULT_CELL_*` env the writer read,
+and the date partition derives from `execution_id` — so no carried metadata is
+needed.
+
+**State-reader metrics** (`:9090/metrics`):
+`noetl_worker_state_shard_reads_total{outcome=hit|miss|fallback}` (the payoff
+distribution — `hit` = shard served, one object read replacing a WAL scan) ·
+`noetl_worker_state_shard_read_duration_seconds` (cold-load latency vs the
+WAL-replay miss cost) · `noetl_worker_state_equivalence_mismatch_total` (the
+`VERIFY` divergence tripwire — **MUST stay 0**). The served-outcome also shows on
+`noetl_worker_state_builder_drive_builds_total{outcome=served_shard}` (vs
+`served_rehydrated` for the WAL path).
 
 ### Cold-start plug-in warmup ([noetl/ai-meta#130](https://github.com/noetl/ai-meta/issues/130))
 

@@ -63,10 +63,26 @@ What the binary expects from its environment to start cleanly:
 
 | Port | Protocol | Purpose | Bind |
 | :-: | :-- | :-- | :-- |
-| `9090` | HTTP | Prometheus scrape endpoint at `/metrics` + `/healthz` + `/readyz` | `${WORKER_METRICS_BIND}` (default `0.0.0.0:9090`) |
+| `9090` | HTTP | Prometheus scrape endpoint at `/metrics` + `/healthz` + `/readyz` + `/livez`, **and** the read-only EHDB tier-query route `GET /ehdb/tiers/{tier}` | `${WORKER_METRICS_BIND}` (default `0.0.0.0:9090`) |
 
-The worker doesn't expose an API.  All traffic flows out (NATS
-pull, HTTP to server) except the scrape port.
+The scrape port also carries the **EHDB Data Query Interface**
+data-plane read handler ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178)):
+`GET /ehdb/tiers/{tier}` where `tier` ∈ `eventlog|kv|object|vector`.
+The noetl-server relays raw-tier queries here over a **direct
+synchronous HTTP read** (not the NATS drive) via
+`NOETL_EHDB_WORKER_QUERY_URL`.  The handler is **read-only**, guarded
+(`worker/src/ehdb/guard.rs` refuses control-plane roles),
+**disabled-by-default** (a strict `outcome=disabled` no-op unless
+`NOETL_EHDB_ENABLED` is truthy — no new env var of its own), bounded
+(`limit`/`top_k` ≤ 1000), and secret-free (it relays the tier
+`*Outcome` view structs verbatim).  It reads the same
+`local_reference` log / durable per-shard segment stores the tier
+mirrors write through; the raw `eventlog` scan k-way-merges across the
+durable shards this replica owns.  Because the mirror is **pod-local**
+and this Service is headless, point the server's query URL at a
+single-replica pool for coherent reads.  Apart from this read route
+the worker exposes no API — all other traffic flows out (NATS pull,
+HTTP to server).
 
 ### Dependencies (outbound)
 
@@ -535,6 +551,37 @@ attribution — `compile` is the dominant phase) ·
 warmup outcome) · `noetl_worker_ready` (0 while warming, 1 once warm — the
 `/readyz` source of truth).
 
+### EHDB Data Query Interface + Flight SQL external driver ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178) + [#184](https://github.com/noetl/ai-meta/issues/184))
+
+Two read-only EHDB surfaces the data-plane worker can expose, both
+**disabled by default** and gated behind `NOETL_EHDB_ENABLED`:
+
+- **In-cluster tier query** (#178) — the `GET /ehdb/tiers/{tier}`
+  route on the existing metrics/query port `:9090` the noetl-server
+  relays to (see [Ports](#ports)).  Adds **no new worker env var of
+  its own** — it rides `NOETL_EHDB_ENABLED` + the tier mirror config.
+- **External Flight SQL driver** (#184) — a dedicated Arrow Flight
+  SQL listener on port **8092** serving the projection tier read-only
+  to apps *outside* the platform.  Inert unless opted in; **fail-closed**
+  (a non-loopback bind with no token alias is refused at startup, so
+  it never serves open).
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EHDB_FLIGHT_SQL` | — (listener never binds) | to enable the driver | Opt-in for the external Flight SQL projection endpoint.  Truthy **and** a data-plane role **and** a satisfiable auth mode are all required before the `:8092` listener binds; otherwise the worker is byte-identical to one without the driver. |
+| `NOETL_EHDB_FLIGHT_SQL_BIND` | `0.0.0.0:8092` | no | Listener socket address.  An unparseable value logs an error and leaves the endpoint unstarted (fail-closed, not fail-open). |
+| `NOETL_EHDB_FLIGHT_SQL_TOKEN_ALIAS` | — | for any non-loopback bind | Keychain alias of the scoped read token the driver requires on every Flight SQL request.  A non-loopback bind **without** this alias is refused — the driver never serves an unauthenticated external listener.  The token is resolved from the keychain, never an env literal. |
+| `NOETL_EHDB_FLIGHT_SQL_TOKEN_FIELD` | (see code) | no | Field within the keychain entry to read the token value from, when the alias resolves to a multi-field secret. |
+| `NOETL_EHDB_FLIGHT_SQL_ALLOW_LOOPBACK_UNAUTH` | — (off) | no | Harness escape hatch: run **without** a token **only** when the bind is loopback.  Never set on a cluster/GKE deployment — it is for local validation against `127.0.0.1` only. |
+
+The driver is **read-only** and serves the projection tier through
+the same `ProjectionDriver` read contract as #178 (built on it, not a
+fork); it opens no write path and relays no secrets.  The kind
+deployment + a pyarrow validation client live in
+[noetl/ops](https://github.com/noetl/ops)
+(`ci/manifests/noetl/ehdb-flightsql-deployment.yaml`,
+`ci/validation/ehdb_flightsql_client.py`).
+
 ## Secrets handling
 
 Same shape as the server:
@@ -558,6 +605,14 @@ Identity, etc.).
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Surface includes NATS pull rate, command claim outcomes, tool
   dispatch durations per tool kind, result-store PUT latency.
+- **EHDB tier queries** ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178)):
+  `noetl_worker_ehdb_query_ops_total{tier,operation,outcome}`
+  (counter) + `noetl_worker_ehdb_query_duration_seconds` (gauge, last
+  op) — recorded by the `GET /ehdb/tiers/{tier}` read handler. Like
+  the other EHDB families, a `disabled` outcome records **nothing**,
+  so a worker with EHDB off (the default) emits a byte-identical
+  `/metrics`. Each query also rides an `ehdb.query` tracing span
+  carrying `execution_id`.
 - **JetStream consumer lag** (`noetl_worker_nats_consumer_pending`
   + `noetl_worker_nats_consumer_ack_pending`, labelled
   `{stream, consumer}`): a periodic lag poller queries JetStream

@@ -628,6 +628,26 @@ Identity, etc.).
   alerts read (see
   [noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103)
   and the ops runbook `noetl-cqrs-publish-only-flip.md`).
+- **NATS resilience / self-heal**
+  ([noetl/ai-meta#163](https://github.com/noetl/ai-meta/issues/163)):
+  two independent in-process reconnect paths keep a NATS bounce from
+  taking the worker down. (1) The **state-builder drain** (system pool)
+  recovers a lost pull consumer — `noetl_worker_state_builder_consumer_recreate_total{reason}`
+  + the `noetl_worker_state_builder_healthy` gauge the `/livez` probe
+  reads. (2) The **main command loop** (every pool) survives a *hard*
+  NATS disconnect (`nats-0` pod delete, full client disconnect) in-process
+  instead of `exit(1)` + k8s crash-restart + full WAL replay: on a
+  pull/ack/nack disconnect it rebuilds the `NatsSubscriber` with bounded
+  exponential backoff (250 ms→10 s) and re-binds the **same durable
+  consumer** (server-side cursor preserved; `claim_command` atomicity
+  keeps exactly-once), recorded on
+  `noetl_worker_command_loop_reconnect_total{reason}` —
+  `reason=pull|ack|nack` (a disconnect surfaced on that op and the
+  subscriber was rebuilt) / `connect_error` (a rebuild attempt failed,
+  retrying). A rising `pull`/`ack`/`nack` rate with the pod's
+  `restart_count` staying flat is the fix working. Like the sibling
+  counter it is a labelled family, so a worker that never hit a
+  disconnect emits **no series** for it (byte-identical `/metrics`).
 - **Materializer counters**:
   `noetl_worker_materializer_drained_total` /
   `_projected_total` / `_duplicates_total` / `_acked_total` /

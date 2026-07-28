@@ -64,6 +64,9 @@ What the binary expects from its environment to start cleanly:
 | Port | Protocol | Purpose | Bind |
 | :-: | :-- | :-- | :-- |
 | `9090` | HTTP | Prometheus scrape endpoint at `/metrics` + `/healthz` + `/readyz` + `/livez`, **and** the read-only EHDB tier-query route `GET /ehdb/tiers/{tier}` | `${WORKER_METRICS_BIND}` (default `0.0.0.0:9090`) |
+| `9100` | TCP | **Command-bus writer host only** — feed ingest; the server publishes commands here | `${NOETL_COMMAND_BUS_INGEST_BIND}` |
+| `9101` | TCP | **Command-bus writer host only** — claim coordinator; worker replicas compete for commands here | `${NOETL_COMMAND_BUS_CLAIM_BIND}` |
+| `9102` | HTTP | **Command-bus writer host only** — `/metrics` carrying `ehdb_feed_total_lag` / `ehdb_feed_shard_lag{shard}` (the KEDA scale signal) | `${NOETL_COMMAND_BUS_METRICS_BIND}` |
 
 The scrape port also carries the **EHDB Data Query Interface**
 data-plane read handler ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178)):
@@ -340,6 +343,47 @@ on the worker pod can't recover the secret from the post-dispatch heap.
 Workers identify themselves at register time with `WORKER_ID`, so that env
 var is required for sealing to work; absent → the wrapper logs a WARN and
 falls back to the plaintext path.
+
+### Command bus — NATS or EHDB ([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194) L1 T4)
+
+> **This is live in production.** Since **2026-07-27** the shastaratech prod
+> cluster runs `NOETL_COMMAND_BUS=ehdb` — commands reach workers over the EHDB
+> feed, not NATS. NATS is still installed as the rollback path; deleting it
+> (T5) is a separate, irreversible approval.
+
+The worker plays two roles here, and they are configured separately.
+
+**As a consumer** (every worker pool) it claims commands from the shard
+coordinator over the network instead of subscribing to NATS. **As a writer
+host** (one designated deployment per command shard) it owns the durable
+command log and serves the ingest / claim / metrics faces that the server and
+all other workers talk to.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_COMMAND_BUS` | `nats` | no | Transport selector: `nats` (today's default) / `ehdb` (claim from the shard coordinator, **no NATS subscriber is created**) / `shadow` (NATS authoritative, EHDB mirrored for parity comparison). Read **once at process start**. |
+| `NOETL_COMMAND_SHARD_COUNT` | `1` | no | Shard modulus. **Must match the server's value** — a mismatch routes commands to a shard nobody claims. Prod runs `1` (the [#202](https://github.com/noetl/ai-meta/issues/202) Option-2 decision); this is a *different axis* from `NOETL_SHARD_COUNT` (#166 state sharding), which is unaffected. |
+| `NOETL_COMMAND_BUS_CLAIM_ADDR` | — | in `ehdb` mode | `host:port` of the shard coordinator to claim from. **A writer host in `ehdb` mode also needs this** — it is a consumer of its own shard too. Omitting it on the writer was one of three config bugs the kind rig caught before prod. |
+| `NOETL_COMMAND_BUS_HOST` | `false` | on the writer | `true` on the deployment that hosts this shard's writer. |
+| `NOETL_COMMAND_BUS_SHARD` | `0` | on the writer | Which shard this writer owns. |
+| `NOETL_COMMAND_BUS_WRITER_DIR` | — | on the writer | Durable command-log directory. **MUST be a PVC** — a pod-local path loses the command log on reschedule. Prod uses `premium-rwo` (PD-SSD) 20Gi. |
+| `NOETL_COMMAND_BUS_INGEST_BIND` | — | on the writer | Ingest listen address; the server publishes here. |
+| `NOETL_COMMAND_BUS_CLAIM_BIND` | — | on the writer | Claim listen address; consumers compete here. |
+| `NOETL_COMMAND_BUS_METRICS_BIND` | — | on the writer | `/metrics` listen address (`ehdb_feed_total_lag`, `ehdb_feed_shard_lag{shard}` — the KEDA signal). |
+| `NOETL_COMMAND_BUS_ACK_WAIT_SECS` | `30` | no | Redelivery window. A claim unacked past this is redelivered to another consumer — the mechanism behind the 0-loss pod-kill result. |
+
+Pool isolation is **not** a separate flag: each consumer subscribes with a
+subject filter (`commands.<pool>.>`) derived from its `NATS_FILTER_SUBJECT`
+segment, and the coordinator only ever hands a member a matching command. A
+user-pool worker therefore cannot claim a system command — proven on prod
+(0 system claims during the canary).
+
+**Rollback** is a single env flip back to `nats` on the server and every
+worker pool, valid for as long as NATS remains installed.
+
+Full cutover procedure, the three-round prod execution log, and the T5
+checklist:
+[ehdb wiki — Runbook: L1 Command-Bus Cutover](https://github.com/noetl/ehdb/wiki/Runbook-L1-Command-Bus-Cutover).
 
 ### NATS
 

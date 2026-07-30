@@ -595,6 +595,73 @@ attribution — `compile` is the dominant phase) ·
 warmup outcome) · `noetl_worker_ready` (0 while warming, 1 once warm — the
 `/readyz` source of truth).
 
+### EHDB command bus ([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194) L1 T4)
+
+`NOETL_COMMAND_BUS` selects which transport carries commands:
+`nats` (default, unchanged), `shadow` (the writer exists and receives
+the server's publishes, but NATS stays authoritative and the worker
+keeps consuming NATS), or `ehdb` (the worker claims from the EHDB
+bus and creates **no** NATS subscriber — the shape T5 needs).
+
+One worker per shard is the **writer host** (`NOETL_COMMAND_BUS_HOST`).
+It opens the shard's durable command log and serves three faces:
+ingest (the server publishes here), claim (worker replicas compete
+here), and a Prometheus lag endpoint (the KEDA signal).  Every other
+worker is a claimer and needs only `NOETL_COMMAND_BUS_CLAIM_ADDR`.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_COMMAND_BUS` | `nats` | no | Transport selector (`nats` / `shadow` / `ehdb`).  Anything unrecognised is `nats`, so a typo degrades to the default rather than to a dark bus. |
+| `NOETL_COMMAND_BUS_HOST` | `false` | no | This worker hosts its shard's writer.  Exactly one pod per shard; a second host on the same volume is not supported (single-writer-per-shard is what makes the shard log ascending). |
+| `NOETL_COMMAND_BUS_SHARD` | `0` | for a host | Which shard this writer owns. |
+| `NOETL_COMMAND_SHARD_COUNT` | `1` | no | Routing modulus.  **Must match the server's** — it is the divisor in the `commands.<pool>.shard.<n>` subject both sides derive. |
+| `NOETL_COMMAND_BUS_WRITER_DIR` | — | for a host | The command log's directory.  **Mount a PVC here.**  It holds the log *and* the committed cursor, so a pod-local `emptyDir` throws away the writer's durable state on every restart. |
+| `NOETL_COMMAND_BUS_INGEST_BIND` | — (never binds) | for a host | Where the server publishes commands (`0.0.0.0:9100`). |
+| `NOETL_COMMAND_BUS_CLAIM_BIND` | — (never binds) | for a host | Where worker replicas compete for commands (`0.0.0.0:9101`). |
+| `NOETL_COMMAND_BUS_METRICS_BIND` | — (never binds) | for a host | The lag / committed-cursor endpoint (`0.0.0.0:9102`); see the metrics note below. |
+| `NOETL_COMMAND_BUS_CLAIM_ADDR` | — | in `ehdb` mode | The claim coordinator as `host:port`.  A **DNS service name** works and is preferred (`noetl-cmdbus-writer.noetl.svc.cluster.local:9101`) — it is resolved at connect time, so a restarted writer's new pod IP is picked up on redial. |
+| `NOETL_COMMAND_BUS_ACK_WAIT_SECS` | `30` | no | How long a claimed-but-unacked command waits before it is redelivered to another replica (the crash-recovery window).  Too low redelivers work still in progress; too high delays recovery from a killed pod. |
+| `NOETL_COMMAND_BUS_CURSOR_PERSIST_MS` | `1000` | no | How often the host persists its committed cursor to `NOETL_COMMAND_BUS_WRITER_DIR` ([noetl/ai-meta#208](https://github.com/noetl/ai-meta/issues/208)).  This is what a restart resumes from; before it existed, every restart replayed the whole shard log.  The cursor may lag reality by one interval, which is the safe direction (a few already-acked commands are redelivered and answered "already claimed").  `0` disables the ticker — the shutdown persist still runs, so a graceful restart is still exact. |
+| `NOETL_COMMAND_BUS_CURSOR_FALLBACK` | `tail` | no | Where the host starts when **no** cursor has been persisted yet — the first boot after #208 shipped, or a wiped volume.  `tail` serves only commands appended after the restart; `beginning` replays the whole log (the pre-#208 behaviour, kept as a rollback lever).  `tail` leans on the control plane's orphaned-command guardrail ([#171](https://github.com/noetl/ai-meta/issues/171)) to re-issue anything skipped by that one-time gap, which is cheaper than stalling dispatch behind a full replay. |
+
+**Restart behaviour** (#208).  A writer restart is a routine event —
+node drain, image bump, OOM, HPA move — and both halves of surviving
+it are now in the binary:
+
+- Claimers detect a writer that stopped answering (TCP keepalive plus
+  a coordinator heartbeat on the claim connection) and redial on their
+  own, so **restarting the writer alone no longer requires restarting
+  the workers**.  A redial logs
+  `EHDB claim_next failed; reconnecting to the claim coordinator`
+  with the claim address, member and filter.
+- The host **resumes from its committed cursor** instead of replaying,
+  and logs the decision once at startup:
+  `EHDB command-bus claim coordinator resumed shard=0 from_cursor=N origin=persisted|fallback_tail|fallback_beginning`.
+  `origin=fallback_*` on a pod that should have had a cursor means the
+  volume did not survive — check that the PVC is really mounted.
+- On SIGTERM the host persists the cursor and **seals** the log.  The
+  seal matters: the storage engine reopens from its durable manifest,
+  so records still in an unsealed part are invisible to the restarted
+  process even though every append was `fsync`ed.  Give the pod enough
+  `terminationGracePeriodSeconds` for the seal to finish.
+
+**Metrics** (`:9102`, host only):
+`ehdb_feed_shard_lag{shard}` + `ehdb_feed_total_lag` (the KEDA trigger —
+undelivered + delivered-but-unacked) ·
+`ehdb_feed_shard_committed{shard}` (the acked-through cursor, i.e. what a
+restart would resume from).  Across a writer restart the committed
+cursor should pick up roughly where it left off; a jump back toward 0
+with a lag spike to the size of the log is the replay regression #208
+fixed.
+
+The writer Deployment is not yet a checked-in `noetl/ops` manifest —
+it lives with the cutover automation in
+[`noetl/ai-meta`](https://github.com/noetl/ai-meta/tree/main/playbooks/194-l1-t4-prod-iac)
+(`cmdbus-writer-shard0.yaml`, its PVC, and the staged
+shadow → canary → flip → rollback scripts).  The claimer side is the
+`NOETL_COMMAND_BUS*` env on the ordinary worker deployments in
+[noetl/ops](https://github.com/noetl/ops).
+
 ### EHDB Data Query Interface + Flight SQL external driver ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178) + [#184](https://github.com/noetl/ai-meta/issues/184))
 
 Two read-only EHDB surfaces the data-plane worker can expose, both

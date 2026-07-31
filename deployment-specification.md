@@ -626,7 +626,20 @@ worker is a claimer and needs only `NOETL_COMMAND_BUS_CLAIM_ADDR`.
 
 **Restart behaviour** (#208).  A writer restart is a routine event —
 node drain, image bump, OOM, HPA move — and both halves of surviving
-it are now in the binary:
+it are now in the binary, shipped in **v5.81.3** and **prod-validated
+2026-07-30**: the writer pod was deleted mid-stream under continuous
+load and 38 executions → **38 COMPLETED**, 114 = 38 × 3 commands,
+**0 duplicates / 0 loss**, redial in **~2.7 s**, resuming from the
+committed cursor rather than replaying the shard.
+
+⚠️ **This mattered more than it looked.**  Before v5.81.3 the pre-fix
+bug had left prod's **user-playbook dispatch silently dead for ~2.4
+days** (writer restarted 2026-07-28 07:49Z; every user-pool claimer
+wedged on a half-open socket with no error anywhere) — masked because
+the system pool happened to restart later and kept its own commands
+flowing.  If you are debugging "executions stuck at `command.issued`",
+check the claimers' *last* log line against the writer's start time
+before anything else.
 
 - Claimers detect a writer that stopped answering (TCP keepalive plus
   a coordinator heartbeat on the claim connection) and redial on their
@@ -643,7 +656,21 @@ it are now in the binary:
   seal matters: the storage engine reopens from its durable manifest,
   so records still in an unsealed part are invisible to the restarted
   process even though every append was `fsync`ed.  Give the pod enough
-  `terminationGracePeriodSeconds` for the seal to finish.
+  `terminationGracePeriodSeconds` for the seal to finish — **prod runs
+  90 s** (raised from the 30 s default for exactly this).
+  ⚠️ The seal covers *graceful* stops.  An ungraceful stop (SIGKILL,
+  node loss) can still lose the unsealed tail of the active part, and
+  the seal itself races in-flight ingest —
+  [noetl/ai-meta#209](https://github.com/noetl/ai-meta/issues/209),
+  open.  On a command bus that is a loss class, so it should land
+  before T5 removes the NATS fallback.
+- The persisted cursor is **clamped to the reopened log's tip**.  This
+  is not a micro-optimisation: the engine resumes from its durable
+  manifest, so a log that lost an unsealed part can reopen *behind* the
+  persisted cursor — and because the writer then re-issues keys from
+  its recovered sequence, a cursor no future key can exceed would
+  filter out every record and take the bus **permanently dark**.
+  Clamping costs at most a small redelivery.
 
 **Metrics** (`:9102`, host only):
 `ehdb_feed_shard_lag{shard}` + `ehdb_feed_total_lag` (the KEDA trigger —
@@ -653,6 +680,27 @@ restart would resume from).  Across a writer restart the committed
 cursor should pick up roughly where it left off; a jump back toward 0
 with a lag spike to the size of the log is the replay regression #208
 fixed.
+
+⚠️ **Do not read the resume log line as proof on its own.**  On the
+prod validation the resume took the durable path
+(`origin=persisted`) yet logged `from_cursor=0`, and
+`ehdb_feed_shard_committed` reset **408 → 165** across the restart —
+the counter is **segment-relative, not a global monotonic offset**.  No
+replay happened (proven by exact command accounting), but the line
+cannot distinguish "resumed" from "replayed from 0".  Until
+[noetl/ehdb#304](https://github.com/noetl/ehdb/pull/304) lands, confirm
+a resume by counting delivered commands, not by reading the cursor.
+
+⚠️ **The exposed lag is whole-shard, not per-pool.**
+`ehdb_feed_total_lag` counts every subject past one committed cursor,
+so on a single-shard deployment carrying both
+`commands.shared.shard.0` and `commands.system.shard.0` it over-reports
+either pool's own queue.  Safe for scaling **up**; the hazard is that a
+stuck system-pool command pins the global cursor and therefore pins lag
+high indefinitely.  Per-subject lag is
+[noetl/ehdb#303](https://github.com/noetl/ehdb/pull/303), open.  See the
+[ops wiki KEDA page](https://github.com/noetl/ops/wiki/manifests-keda)
+for how this feeds the user pool's autoscaler.
 
 The writer Deployment is not yet a checked-in `noetl/ops` manifest —
 it lives with the cutover automation in

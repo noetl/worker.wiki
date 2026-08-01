@@ -1,14 +1,26 @@
 # nats and mcp tool kinds
 
-> **The `nats` tool kind is dead on every deployed cluster (2026-08-01).**
-> NATS has been removed from the platform
-> ([noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212)), so a
-> playbook step with `kind: nats` has nothing to connect to. The kind is still
-> *registered* only because five catalog playbooks (three auth, two test) still
-> declare it and removing it would turn a dormant step into a hard
-> "unknown tool kind"; those playbooks need their redundant `cache_session`
-> steps dropped first — the gateway already populates its own session cache.
-> Tracked in [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219).
+> **The `nats` tool kind is a supported user-facing integration.** It is one of
+> several ways a playbook reaches an **external** data or messaging service the
+> user brings themselves — alongside `postgres`, `duckdb`, `http`, and the
+> object-store kinds. The endpoint comes from the step's own `url` or from a
+> keychain credential alias: **the user's broker, not the platform's.**
+>
+> Do not confuse it with the internal bus. NoETL's own command bus, event bus,
+> and KV store run on **EHDB** and no longer speak NATS
+> ([noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212)). That
+> removal deleted the internal NATS client, listener, and KV buckets — it did
+> **not** touch this tool, which lives in the separate `noetl-tools` crate with
+> its own `async-nats` dependency. EHDB is internal transient infrastructure and
+> is never exposed as a user store.
+>
+> Verified end to end on worker **v5.91.2** (the post-removal build) against a
+> user-provided broker: `kv_put` → `kv_get` → `kv_keys` round-trips business
+> data intact. Regression guard:
+> [`tests/user_nats_tool_dispatch.rs`](https://github.com/noetl/worker/blob/main/tests/user_nats_tool_dispatch.rs).
+> An earlier revision of this page called the kind "dead" — that was wrong, and
+> [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219) (which
+> proposed removing it) is closed as *won't remove*.
 
 
 Added in `noetl-tools 2.15.0` (`nats`) and `2.16.0` (`mcp`) — both are dispatched through the worker's existing dynamic `ToolRegistry` with no per-variant match arms in the worker code itself.

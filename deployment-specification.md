@@ -11,10 +11,22 @@
 > `NatsSubscriber`, `NatsCommandSource` and the NATS lag poller are gone;
 > `CommandNotification`, `segment_from_filter` and `claim_outcome` moved to
 > `src/dispatch.rs` because they were NATS-*named* but on the live EHDB path.
-> The `async-nats` dependency still ships for `state_builder`'s legacy drain,
-> the materializers' NATS arms and `spool_runtime`'s `nats_object` backend —
-> all dead, removal tracked in
-> [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219).
+> **This is about the internal bus only.** `nats` is also a **user-facing tool
+> kind**: a playbook step can point it at the user's *own* broker to store or
+> publish business data, the same way `postgres`, `duckdb` and the object-store
+> kinds reach user-supplied services. That tool lives in the separate
+> `noetl-tools` crate with its own `async-nats`, takes its endpoint from the
+> step's `url` or a keychain credential, and **is fully supported** — verified
+> on v5.91.2 by [`tests/user_nats_tool_dispatch.rs`](https://github.com/noetl/worker/blob/main/tests/user_nats_tool_dispatch.rs).
+> See [nats-mcp-tool-kinds](nats-mcp-tool-kinds). EHDB is internal transient
+> infrastructure and is never exposed as a user store.
+>
+> The worker's own `async-nats` dependency still ships for `state_builder`'s
+> WAL-rehydrate path (live under `shard_read_verify`, reads `NATS_URL`), the
+> materializers' NATS arms and `spool_runtime`'s `nats_object` backend.
+> [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219) once proposed
+> dropping the dependency wholesale; it is **closed as won't-remove** — doing so
+> would have taken the user-facing tool and the rehydrate path with it.
 > Recovery path: the DR IaC in
 > [`playbooks/211-t3-events-migration/nats-dr/`](https://github.com/noetl/ai-meta/tree/main/playbooks/211-t3-events-migration/nats-dr).
 > See [noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212) and

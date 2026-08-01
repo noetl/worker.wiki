@@ -1,5 +1,16 @@
 # nats and mcp tool kinds
 
+> **The `nats` tool kind is dead on every deployed cluster (2026-08-01).**
+> NATS has been removed from the platform
+> ([noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212)), so a
+> playbook step with `kind: nats` has nothing to connect to. The kind is still
+> *registered* only because five catalog playbooks (three auth, two test) still
+> declare it and removing it would turn a dormant step into a hard
+> "unknown tool kind"; those playbooks need their redundant `cache_session`
+> steps dropped first — the gateway already populates its own session cache.
+> Tracked in [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219).
+
+
 Added in `noetl-tools 2.15.0` (`nats`) and `2.16.0` (`mcp`) — both are dispatched through the worker's existing dynamic `ToolRegistry` with no per-variant match arms in the worker code itself.
 
 ## nats (2.15.0 / noetl/tools#12)

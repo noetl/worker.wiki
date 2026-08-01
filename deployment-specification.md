@@ -1,5 +1,26 @@
 # Deployment Specification
 
+> **NATS is fully removed from the command path (2026-08-01).**
+> The worker claims commands from the **EHDB bus** (`NOETL_COMMAND_BUS=ehdb` +
+> `NOETL_COMMAND_BUS_CLAIM_ADDR`) and its pool comes from
+> **`NOETL_FEED_FILTER_SUBJECT`** — the legacy `NATS_FILTER_SUBJECT` name is no
+> longer read. A worker that cannot resolve a pool now **refuses to start**
+> rather than silently joining `shared`, which previously stalled every
+> execution with nothing in the logs
+> ([noetl/ai-meta#218](https://github.com/noetl/ai-meta/issues/218)).
+> `NatsSubscriber`, `NatsCommandSource` and the NATS lag poller are gone;
+> `CommandNotification`, `segment_from_filter` and `claim_outcome` moved to
+> `src/dispatch.rs` because they were NATS-*named* but on the live EHDB path.
+> The `async-nats` dependency still ships for `state_builder`'s legacy drain,
+> the materializers' NATS arms and `spool_runtime`'s `nats_object` backend —
+> all dead, removal tracked in
+> [noetl/ai-meta#219](https://github.com/noetl/ai-meta/issues/219).
+> Recovery path: the DR IaC in
+> [`playbooks/211-t3-events-migration/nats-dr/`](https://github.com/noetl/ai-meta/tree/main/playbooks/211-t3-events-migration/nats-dr).
+> See [noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212) and
+> [#220](https://github.com/noetl/ai-meta/issues/220).
+
+
 This page is the durable reference for **deploying noetl-worker**
 into any environment.  It covers the runtime contract the binary
 expects, the resources it consumes, the network surface it
@@ -30,18 +51,23 @@ provide; the manifests are the implementation.
 | Current version | see [`Cargo.toml`](https://github.com/noetl/worker/blob/main/Cargo.toml) `package.version` |
 | Language / runtime | Rust 1.91+; Tokio multi-threaded |
 | Process model | Single binary, single process per pod |
-| Role | NATS pull consumer + tool dispatch.  Stateless atomic-compute block per `agents/rules/execution-model.md`. |
+| Role | EHDB command-bus claimer + tool dispatch.  Stateless atomic-compute block per `agents/rules/execution-model.md`. |
 
 ## Runtime contract
 
 What the binary expects from its environment to start cleanly:
 
-1. **NATS reachable** at `${NATS_URL}` with the JetStream
-   consumer + stream provisioned (see [NATS layout](#nats-layout)).
-   Hard requirement; without it the worker exits.
+1. **EHDB command-bus coordinator reachable** at
+   `${NOETL_COMMAND_BUS_CLAIM_ADDR}` (the writer's claim face, `:9101`), with
+   `NOETL_COMMAND_BUS=ehdb`.  Hard requirement.
+1b. **`NOETL_FEED_FILTER_SUBJECT` set** (e.g. `noetl.commands.system.>`).  It is
+   the input the worker's **EHDB pool** is derived from.  A worker that cannot
+   resolve a pool **refuses to start** rather than defaulting to `shared` — a
+   crashloop an operator sees in seconds beats a cluster that looks healthy
+   while nothing progresses ([noetl/ai-meta#218](https://github.com/noetl/ai-meta/issues/218)).
 2. **noetl-server reachable** at `${NOETL_SERVER_URL}` (HTTP).
    The worker's per-command `server_url` override (set by the
-   publishing server on every NATS notification per
+   publishing server on every command notification per
    [noetl/ai-meta#53](https://github.com/noetl/ai-meta/issues/53))
    takes precedence at runtime; the env var is the initial
    default for one-server deployments.
@@ -54,8 +80,10 @@ What the binary expects from its environment to start cleanly:
    ephemeral pods; for StatefulSets prefer setting it explicitly
    from the pod ordinal so logs + metrics stay readable across
    restarts).
-5. **KEDA-managed scaling**: the worker is designed to be scaled
-   by KEDA on NATS consumer lag.  See [Scaling](#scaling).
+5. **KEDA-managed scaling**: the worker is scaled by KEDA on **EHDB per-subject
+   lag**, scraped from the writer's `:9102` `/metrics`
+   (`ehdb_feed_subject_lag{subject="commands.<pool>.shard.<n>"}`).  The old
+   `nats-jetstream` trigger is gone.  See [Scaling](#scaling).
 
 ## Network surface
 
@@ -101,9 +129,9 @@ NoETL platform data is accessible via server API only.
 
 ## Resources
 
-Recommended starting point for production.  Workers scale on NATS
-backlog (KEDA), so each replica should be sized for one concurrent
-playbook dispatch.
+Recommended starting point for production.  Workers scale on **EHDB per-subject
+backlog** (KEDA), so each replica should be sized for one concurrent playbook
+dispatch.
 
 | Resource | Request | Limit | Notes |
 | :-: | :-: | :-: | :-- |
@@ -192,7 +220,7 @@ is not fronted by a Service).
 ## NATS layout
 
 - **Stream**: `noetl_commands` (default; override via
-  `NATS_STREAM`).  Subjects: `noetl.commands.>`.
+  `NATS_STREAM`).  Subjects: `noetl.commands.>`.  **Historical — the NATS layout below is retained for the DR path only.**
 - **Consumer**: pull-based, durable.  Default name `worker-pool`
   (override via `NATS_CONSUMER`).  Filter subject:
   `noetl.commands` (override via `NATS_FILTER_SUBJECT`).
@@ -389,7 +417,9 @@ checklist:
 
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
-| `NATS_URL` | `nats://localhost:4222` | yes | NATS server URL.  In kind: `nats://nats.noetl.svc:4222`; in GKE: matches the NATS Helm release's Service. |
+| `NOETL_FEED_FILTER_SUBJECT` | — | **yes** | The routing filter subject the worker's **EHDB pool** is derived from (`noetl.commands.system.>` → pool `system`).  Replaces the legacy `NATS_FILTER_SUBJECT`, whose fallback was removed.  Unset / unresolvable → the worker **refuses to start** ([noetl/ai-meta#218](https://github.com/noetl/ai-meta/issues/218)). |
+| `NOETL_COMMAND_BUS` | `nats` | **yes — set to `ehdb`** | Any value other than `ehdb` is a startup error: the NATS transport no longer exists. |
+| `NOETL_COMMAND_BUS_CLAIM_ADDR` | — | **yes** | The writer's claim face, e.g. `noetl-cmdbus-writer-0.noetl.svc.cluster.local:9101`. |
 | `NATS_USER` | — | when NATS auth | NATS user. |
 | `NATS_PASSWORD` | — | when NATS auth | NATS password.  Should come from a K8s Secret. |
 | `NATS_STREAM` | `noetl_commands` | no | JetStream stream name.  Override only when running multiple NoETL deployments on one NATS cluster. |

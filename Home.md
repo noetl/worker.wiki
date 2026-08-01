@@ -1,5 +1,11 @@
 # noetl-worker
 
+> **NATS is removed from the worker's command path (2026-08-01).** Commands come
+> from the EHDB bus; the pool comes from `NOETL_FEED_FILTER_SUBJECT`. See
+> [deployment-specification](deployment-specification) and
+> [noetl/ai-meta#220](https://github.com/noetl/ai-meta/issues/220).
+
+
 The NoETL worker pool: a NATS-driven pull-model executable that consumes command events from JetStream and runs them against the [noetl-tools][tools] registry.
 
 ## What the worker is

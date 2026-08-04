@@ -714,6 +714,29 @@ before anything else.
   filter out every record and take the bus **permanently dark**.
   Clamping costs at most a small redelivery.
 
+**Shutdown sequence + its knobs** (#209, #226).  A process may host
+more than one writer — the command bus **and** the events feed — and
+the phases run **across every host at once** rather than finishing one
+host before starting the next: stop *all* ingest → quiesce *once* →
+persist *all* cursors → seal *all* engines.  Host-at-a-time left the
+second host accepting and appending for the whole of the first host's
+sequence and then spent its own deadline from a standing start, out of
+the same shared budget.
+
+| Variable | Default | Required | Meaning |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_SHUTDOWN_TIMEOUT_MS` | `15000` | no | Total budget for the whole shutdown sequence, across every host.  Bounded so a wedged uploader cannot hold the pod past `terminationGracePeriodSeconds` and turn a graceful stop into the SIGKILL that loses the tail.  Must stay comfortably below the grace period. |
+| `NOETL_EHDB_SHUTDOWN_QUIESCE_MS` | `250` | no | How long already-accepted publishers get to land and be acked after the listeners close, before the seal.  Paid **once** for all hosts, not per host.  Connections already accepted are owned by tasks inside `ehdb-feed` and cannot be cancelled from outside, so this window is what lets their appends reach the *pre-seal* part; anything that misses it is refused by the closed writer and republished to the replacement. |
+| `NOETL_EHDB_SHUTDOWN_STOP_TIMEOUT_MS` | `2000` | no | How long to wait for each host's faces to confirm their listener is actually closed before sealing anyway.  A face that will not stop is a bug, but sealing late is worse than sealing with a listener open — the seal is what prevents loss.  A timeout is logged, not fatal. |
+
+Verify a graceful stop from the terminating pod's own log: it should
+end with `EHDB writer hosts all sealed — shutdown complete` and
+`Worker stopped`.  An **ERROR** line saying the hosts did *not* all
+seal — or the absence of both lines — means an unsealed tail, and the
+next incarnation will resume `clamped=true` over a log that came back
+below its own persisted cursor.  The same fact is on `/metrics` as
+`noetl_worker_shutdown_hosts_sealed` vs `_total`; see *Observability*.
+
 **Metrics** (`:9102`, host only):
 `ehdb_feed_shard_lag{shard}` + `ehdb_feed_total_lag` (the KEDA trigger —
 undelivered + delivered-but-unacked) ·
@@ -849,6 +872,40 @@ Identity, etc.).
   `restart_count` staying flat is the fix working. Like the sibling
   counter it is a labelled family, so a worker that never hit a
   disconnect emits **no series** for it (byte-identical `/metrics`).
+- **Graceful-shutdown seal**
+  ([noetl/ai-meta#226](https://github.com/noetl/ai-meta/issues/226)):
+  `noetl_worker_shutdown_hosts_sealed` +
+  `noetl_worker_shutdown_hosts_total`, written **once**, immediately
+  before exit. `sealed < total` on a terminating pod means an unsealed
+  tail, and the next incarnation's resume over that log will clamp.
+  A pod that terminates without ever writing them never reached the
+  seal at all.
+
+  This exists because a partial seal used to be observable **only on
+  the next boot**, as a `clamped=true` resume over a log that had come
+  back below its own persisted cursor — i.e. after the records were
+  already gone. In prod the terminating pod logged
+  `sealing EHDB writer hosts before exit hosts=2`, sealed the command
+  bus, and stopped: no events seal, no `Worker stopped`, and **no
+  expiry line from the 15 s shutdown budget either**, because the
+  starving seal had also stopped tokio's timer. `seal_all` now logs at
+  **ERROR** when any host is left unsealed, in the terminating pod's
+  own log, while an operator is still watching.
+- **Events-consumer reattach**
+  ([noetl/ai-meta#225](https://github.com/noetl/ai-meta/issues/225)):
+  `noetl_worker_events_consumer_redials_total{face}` — `face` is
+  `group_claim` (the `:9104` named-group claim path) or `wal` (the
+  `:9108` fan-out the off-server state builder subscribes to). A
+  rising count around a writer restart is the consumers reattaching;
+  a **flat** count while a group cursor is not advancing is the wedge.
+
+  Before #225 this counter could not have moved even while the
+  consumers were wedged: neither events face carried the TCP keepalive
+  + negotiated heartbeat the command claim path got in
+  [#208](https://github.com/noetl/ai-meta/issues/208), so a half-open
+  socket left the parked read neither yielding nor erroring — and the
+  redial paths downstream were unreachable for want of an `Err`.
+  `noetl.event` took no writes for 3h24m with `/readyz` ready.
 - **Materializer counters**:
   `noetl_worker_materializer_drained_total` /
   `_projected_total` / `_duplicates_total` / `_acked_total` /

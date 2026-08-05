@@ -529,6 +529,55 @@ for silent state loss.
 `NOETL_STATE_INDEX_MAX_EXECUTIONS` and `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY`
 exist in the same code path and are **not** set in prod.
 
+#### Bus source selectors and shard identity
+
+> Found 2026-08-05 by a second pass. The first pass matched only
+> `env::var("NOETL_*")` and missed everything read through the crate's
+> `env_bool` / `env_u32` / `env_u64` / `env_addr` helpers — **55 variables in
+> this binary**. All eight below are set in prod.
+
+Each consumer picks its transport independently. Post-T5 they are all `ehdb`,
+and there is nothing else to point them at.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_MATERIALIZER_SOURCE` | unset | yes, in prod | Transport the event materializer drains. **Prod: `ehdb`.** |
+| `NOETL_RESULT_MATERIALIZER_SOURCE` | unset | yes, in prod | Same for the result materializer. **Prod: `ehdb`.** |
+| `NOETL_STATE_MATERIALIZER_SOURCE` | unset | yes, in prod | Same for the state materializer. **Prod: `ehdb`.** |
+| `NOETL_STATE_BUILDER_SOURCE` | unset | yes, in prod | Same for the off-server state builder. **Prod: `ehdb`.** |
+
+⚠ They are **four independent selectors**, not one switch. A cutover that
+misses one leaves that single consumer pointed elsewhere while the other three
+move, and nothing cross-checks them.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SHARD_INDEX` | `0` | yes, per shard | This pod's shard ordinal. **Prod: `0` on `noetl-worker-system-pool`, `1` on `-shard1`** — the #166 Phase 5 two-shard system pool. |
+| `NOETL_STATE_INDEX_SWEEP_SECS` | `15` | no | How often the chain-index eviction sweep runs. Completes the bounds documented above: TTL and byte-ceiling decide *what* is evicted, this decides *how often* anything is. **Prod: `30`.** |
+
+#### `NOETL_STATE_AFFINITY_ROUTE` — set in prod, read by nothing
+
+| Variable | Prod value | Effect |
+| :-- | :-- | :-- |
+| `NOETL_STATE_AFFINITY_ROUTE` | `true` | **none** |
+
+Its only reader is `sharding::AffinityConfig::from_env`, which has no caller.
+`AffinityConfig::decide()` is exercised only by `sharding.rs`'s own unit tests,
+and `record_affinity_decision` — the counter for those decisions — has no caller
+either, so the metric is absent from a live pod.
+
+The steering block that used all three was deleted by `14a3f1f chore(nats):
+remove the NATS command path` during T5 and was not reinstated on the EHDB path.
+The likely reading is that it is **superseded rather than lost** — Phase 5 put
+system workers on per-shard durable consumers and L1 T4 made pool isolation and
+shard routing subject dimensions, so the writer routes and worker-side steering
+is redundant. That is inference, not proof; the code cannot tell the two apart.
+
+Until it is settled, read this variable as **decorative**: setting it `true`
+does not enable anything. Tracked on
+[noetl/ai-meta#242](https://github.com/noetl/ai-meta/issues/242) and
+[#166](https://github.com/noetl/ai-meta/issues/166).
+
 #### Events-bus addresses (post-T5)
 
 Also live on both system-pool shards and previously undocumented. Both are read

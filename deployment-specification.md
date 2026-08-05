@@ -557,20 +557,30 @@ Per-tier limits and tuning, same default-off caveat:
 
 | Variable | Tier |
 | :-- | :-- |
-| `NOETL_EHDB_EVENTLOG_DURABLE_DIR`, `_SHARED_DIR` | ⚠ **pod-local unless a PVC is mounted** |
-| `NOETL_EHDB_EVENTLOG_SEGMENT_MAX_BYTES`, `_MAX_PAYLOAD_BYTES`, `_GC_INTERVAL_SECS` | event log |
+| `NOETL_EHDB_EVENTLOG_DURABLE_DIR` | event log — ⚠ **pod-local unless a PVC is mounted** |
+| `NOETL_EHDB_EVENTLOG_SHARED_DIR` | event log — same PVC caveat |
+| `NOETL_EHDB_EVENTLOG_SEGMENT_MAX_BYTES` | event log |
+| `NOETL_EHDB_EVENTLOG_MAX_PAYLOAD_BYTES` | event log |
+| `NOETL_EHDB_EVENTLOG_GC_INTERVAL_SECS` | event log |
 | `NOETL_EHDB_KV_MAX_VALUE_BYTES` | KV |
 | `NOETL_EHDB_OBJECT_MAX_BYTES` | object |
 | `NOETL_EHDB_PROJECTION_MAX_BATCH` | projection |
 | `NOETL_EHDB_VECTOR_MAX_DIMENSIONS` | vector |
-| `NOETL_EHDB_DATAPLANE_MAX_PAYLOAD_BYTES`, `_MAX_READ_LIMIT` | data plane |
-| `NOETL_EHDB_EVENTSTREAM_MAX_PAYLOAD_BYTES`, `_MAX_CONSUME_LIMIT` | event stream |
-| `NOETL_EHDB_RAG_TOP_K`, `_MAX_CHUNK_BYTES`, `_TIME_BUDGET_MS` | RAG retrieval |
-| `NOETL_EHDB_SYSTEM_MAX_MODULE_BYTES`, `_MAX_CAPABILITIES` | system/wasm store |
+| `NOETL_EHDB_DATAPLANE_MAX_PAYLOAD_BYTES` | data plane |
+| `NOETL_EHDB_DATAPLANE_MAX_READ_LIMIT` | data plane |
+| `NOETL_EHDB_EVENTSTREAM_MAX_PAYLOAD_BYTES` | event stream |
+| `NOETL_EHDB_EVENTSTREAM_MAX_CONSUME_LIMIT` | event stream |
+| `NOETL_EHDB_RAG_TOP_K` | RAG retrieval |
+| `NOETL_EHDB_RAG_MAX_CHUNK_BYTES` | RAG retrieval |
+| `NOETL_EHDB_RAG_TIME_BUDGET_MS` | RAG retrieval |
+| `NOETL_EHDB_SYSTEM_MAX_MODULE_BYTES` | system/wasm store |
+| `NOETL_EHDB_SYSTEM_MAX_CAPABILITIES` | system/wasm store |
 | `NOETL_EHDB_READINESS_TIMEOUT_SECONDS` | readiness gate |
 
-Flight SQL (`NOETL_EHDB_FLIGHT_SQL`, `_BIND`, `_TOKEN_ALIAS`, `_TOKEN_FIELD`,
-`_ALLOW_LOOPBACK_UNAUTH`) is documented in its own section below.
+Flight SQL — `NOETL_EHDB_FLIGHT_SQL`, `NOETL_EHDB_FLIGHT_SQL_BIND`,
+`NOETL_EHDB_FLIGHT_SQL_TOKEN_ALIAS`, `NOETL_EHDB_FLIGHT_SQL_TOKEN_FIELD`,
+`NOETL_EHDB_FLIGHT_SQL_ALLOW_LOOPBACK_UNAUTH` — is documented in its own
+section below.
 
 ⚠ `NOETL_EHDB_FLIGHT_SQL_ALLOW_LOOPBACK_UNAUTH` disables authentication on the
 loopback interface. Development only.

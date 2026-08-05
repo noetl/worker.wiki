@@ -815,7 +815,9 @@ cell + `s{fnv:04}` folder as that execution's result bytes.
 `…_evicted_total{reason=idle|max_open}` ·
 `…_open_shards` (resident working set, `O(live executions)`) ·
 `…_cycle_duration_seconds`. Writer lag rides
-`noetl_worker_nats_consumer_pending{consumer="noetl_state_materializer"}`.
+`ehdb_events_group_lag{group="noetl_state_materializer"}` — it used to ride a
+worker-side JetStream gauge, which T5 left with nothing writing it
+([noetl/ai-meta#242](https://github.com/noetl/ai-meta/issues/242)).
 
 ### Object-store state-shard cold-load ([noetl/ai-meta#166](https://github.com/noetl/ai-meta/issues/166) Phase 3)
 
@@ -1078,6 +1080,25 @@ Identity, etc.).
 
 ## Observability
 
+- **`noetl_worker_build_info{version}`** — always `1`; the `version` label
+  identifies the running binary.
+
+  Read this first when a metric you expect is missing.  `Registry::gather`
+  prunes metric families with no children, so **every labelled metric is
+  absent from `/metrics` until something increments it** — registering it is
+  not enough.  That makes absence ambiguous between "this has never happened"
+  and "this binary predates the metric", and the two want opposite responses.
+
+  Where the label set is closed the series are pinned at `0` at startup so a
+  scrape reads `0` rather than nothing.  Where it is open — as on
+  `noetl_worker_event_emit_failed_total{event_type}`, which takes a free-form
+  string — pinning cannot work at all, and this gauge is the only way to tell
+  the two cases apart.  Added in
+  [noetl/ai-meta#238](https://github.com/noetl/ai-meta/issues/238); before it,
+  nothing on `/metrics` carried the version, so the question was answered from
+  the Deployment's image tag — a different representation, which can disagree
+  with what is actually running.
+
 - **Metrics**: Prometheus surface at `:9090/metrics` per
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Surface includes NATS pull rate, command claim outcomes, tool
@@ -1090,19 +1111,29 @@ Identity, etc.).
   so a worker with EHDB off (the default) emits a byte-identical
   `/metrics`. Each query also rides an `ehdb.query` tracing span
   carrying `execution_id`.
-- **JetStream consumer lag** (`noetl_worker_nats_consumer_pending`
-  + `noetl_worker_nats_consumer_ack_pending`, labelled
-  `{stream, consumer}`): a periodic lag poller queries JetStream
-  consumer info on an independent task and sets these gauges.  It
-  covers the command consumer always, **and** the materializer
-  consumer (`{stream="noetl_events", consumer="noetl_materializer"}`)
-  whenever `NOETL_MATERIALIZER_ENABLED=true`.  The latter is the
-  earliest signal that, under the server's
-  `NOETL_EVENT_INGEST_PUBLISH_ONLY` gate, published events are piling
-  up un-materialized — it climbs even when the materializer loop
-  itself has stalled or died (the loop can't report its own lag; the
-  independent poller can).  It is the metric the CQRS flip guardrail
-  alerts read (see
+- **Materializer / consumer lag** — `ehdb_events_group_lag{group}`,
+  exposed by the **EHDB writer**, not by the worker.
+
+  This replaced a pair of worker gauges
+  (`noetl_worker_nats_consumer_pending` + `_ack_pending`, labelled
+  `{stream, consumer}`) written by a periodic JetStream lag poller.
+  **T5 deleted JetStream and the poller with it**, so from that point
+  the gauges were never written again — and because a labelled metric
+  is absent from `/metrics` until something increments it, they simply
+  stopped appearing rather than reading zero.  The recording rule and
+  the three backlog alerts built on them went permanently inert with
+  no error anywhere.  Both gauges are removed outright in
+  [noetl/ai-meta#242](https://github.com/noetl/ai-meta/issues/242).
+
+  The signal itself still matters and is unchanged in meaning: under
+  the server's `NOETL_EVENT_INGEST_PUBLISH_ONLY` gate it is the
+  earliest indication that published events are piling up
+  un-materialized, and it climbs even when the materializer loop has
+  stalled or died — the loop cannot report its own lag, so the
+  measurement has to come from outside it.  That is now the writer
+  rather than a per-pod poller, which also removes the need to dedup
+  across system-pool pods.  It is what the CQRS flip guardrail alerts
+  read (see
   [noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103)
   and the ops runbook `noetl-cqrs-publish-only-flip.md`).
 - **NATS resilience / self-heal**

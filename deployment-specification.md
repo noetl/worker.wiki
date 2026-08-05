@@ -529,6 +529,68 @@ for silent state loss.
 `NOETL_STATE_INDEX_MAX_EXECUTIONS` and `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY`
 exist in the same code path and are **not** set in prod.
 
+#### EHDB tier drivers (`NOETL_EHDB_*`) — all default-off, none in prod
+
+> Documented 2026-08-05. These were invisible to three earlier sweeps because
+> their names live in **constants** (`pub const EHDB_KV_MODE_ENV: &str =
+> "NOETL_EHDB_KV"`) and are read as `env::var(CONST)` — a pattern matching a
+> literal inside the call sees nothing.
+
+EHDB's storage tiers are selected per tier, not by one switch. Every one
+defaults to off; **none is set on any prod workload**. The bus is live in prod;
+the storage tiers are not ([ehdb#241](https://github.com/noetl/ehdb/issues/241)).
+
+| Variable | Purpose |
+| :-- | :-- |
+| `NOETL_EHDB_ENABLED` | master switch for the EHDB client surface |
+| `NOETL_EHDB_MODE`, `NOETL_EHDB_CLIENT_ROLE`, `NOETL_EHDB_CAPABILITIES` | client posture and declared capabilities |
+| `NOETL_RUN_MODE` | run posture the contract checks against |
+| `NOETL_EHDB_EVENTLOG` | driver for the **event-log** tier |
+| `NOETL_EHDB_KV` | driver for the **KV** tier |
+| `NOETL_EHDB_OBJECT` | driver for the **object/blob** tier |
+| `NOETL_EHDB_PROJECTION` | driver for the **projection** tier |
+| `NOETL_EHDB_VECTOR` | driver for the **vector** tier |
+| `NOETL_EHDB_LOCAL_REFERENCE_LOG` | local reference-log mode |
+| `NOETL_EHDB_TENANT`, `NOETL_EHDB_NAMESPACE` | scoping for the Flight SQL surface |
+
+Per-tier limits and tuning, same default-off caveat:
+
+| Variable | Tier |
+| :-- | :-- |
+| `NOETL_EHDB_EVENTLOG_DURABLE_DIR`, `_SHARED_DIR` | ⚠ **pod-local unless a PVC is mounted** |
+| `NOETL_EHDB_EVENTLOG_SEGMENT_MAX_BYTES`, `_MAX_PAYLOAD_BYTES`, `_GC_INTERVAL_SECS` | event log |
+| `NOETL_EHDB_KV_MAX_VALUE_BYTES` | KV |
+| `NOETL_EHDB_OBJECT_MAX_BYTES` | object |
+| `NOETL_EHDB_PROJECTION_MAX_BATCH` | projection |
+| `NOETL_EHDB_VECTOR_MAX_DIMENSIONS` | vector |
+| `NOETL_EHDB_DATAPLANE_MAX_PAYLOAD_BYTES`, `_MAX_READ_LIMIT` | data plane |
+| `NOETL_EHDB_EVENTSTREAM_MAX_PAYLOAD_BYTES`, `_MAX_CONSUME_LIMIT` | event stream |
+| `NOETL_EHDB_RAG_TOP_K`, `_MAX_CHUNK_BYTES`, `_TIME_BUDGET_MS` | RAG retrieval |
+| `NOETL_EHDB_SYSTEM_MAX_MODULE_BYTES`, `_MAX_CAPABILITIES` | system/wasm store |
+| `NOETL_EHDB_READINESS_TIMEOUT_SECONDS` | readiness gate |
+
+Flight SQL (`NOETL_EHDB_FLIGHT_SQL`, `_BIND`, `_TOKEN_ALIAS`, `_TOKEN_FIELD`,
+`_ALLOW_LOOPBACK_UNAUTH`) is documented in its own section below.
+
+⚠ `NOETL_EHDB_FLIGHT_SQL_ALLOW_LOOPBACK_UNAUTH` disables authentication on the
+loopback interface. Development only.
+
+#### Auto-sink (`NOETL_AUTOSINK_*`) — default off, not in prod
+
+| Variable | Purpose |
+| :-- | :-- |
+| `NOETL_AUTOSINK` | Master switch. Truthy makes the auto-sink task *eligible* to spawn — it still needs a positive interval, so setting this alone does nothing. |
+| `NOETL_AUTOSINK_INTERVAL_SECS` | Sweep interval; non-positive keeps the task unspawned. |
+| `NOETL_AUTOSINK_MIN_BYTES` | Minimum size before a sink is worthwhile. |
+| `NOETL_AUTOSINK_TARGET` | Sink destination. |
+
+#### Keychain strictness
+
+| Variable | Default | Why |
+| :-- | :-- | :-- |
+| `NOETL_KEYCHAIN_STRICT` | **off** | Truthy makes an unresolved keychain alias fail loudly instead of rendering empty, and distinguishes `NotFound` from `FetchFailed`. Shipped in **v5.97.0**. Deliberately default-off: a playbook naming an alias it does not strictly need would start failing, which is the right end state but a behaviour change that wants an explicit opt-in. |
+| `NOETL_TEST_H5_SOURCE_PROBE` | — | Test probe; not deployment configuration. |
+
 #### Embedded events-bus writer (`NOETL_EVENT_BUS_*`)
 
 Set only on the pod that **hosts** the writer. `NOETL_EVENT_BUS_HOST` is the

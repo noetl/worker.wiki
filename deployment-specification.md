@@ -539,10 +539,17 @@ worker pools — prod runs the writer as its own StatefulSet
 | Variable | Default | Why |
 | :-- | :-- | :-- |
 | `NOETL_EVENT_BUS_HOST` | off | Host the events-bus writer in this process. |
-| `NOETL_EVENT_BUS_INGEST_BIND` / `_CLAIM_BIND` / `_SSE_BIND` / `_KV_BIND` / `_WAL_BIND` / `_METRICS_BIND` | unset | Bind addresses for the six faces (9103/9104/9105/9107/9108/9106 in the deployed layout). |
+| `NOETL_EVENT_BUS_INGEST_BIND` | unset | Ingest face (9103 in the deployed layout). |
+| `NOETL_EVENT_BUS_CLAIM_BIND` | unset | Claim face (9104). |
+| `NOETL_EVENT_BUS_SSE_BIND` | unset | SSE face (9105) — the gateway's `NOETL_EVENT_FEED_ADDR` target. |
+| `NOETL_EVENT_BUS_METRICS_BIND` | unset | Metrics face (9106) — the `events-lag` port nothing currently scrapes. |
+| `NOETL_EVENT_BUS_KV_BIND` | unset | KV face (9107) — the gateway's `NOETL_KV_ADDR` target. |
+| `NOETL_EVENT_BUS_WAL_BIND` | unset | WAL fan-out face (9108) — the state builder's `NOETL_EVENT_BUS_WAL_ADDR` target. |
 | `NOETL_EVENT_BUS_SHARD` | `0` | This writer's shard ordinal. |
 | `NOETL_EVENT_SHARD_COUNT` | `1` | Total event shards. |
-| `NOETL_EVENT_BUS_WRITER_DIR` / `_KV_DIR` | unset | On-disk roots for the log and KV. ⚠ **pod-local unless a PVC is mounted** — the same trap as the durable eventlog dir above. |
+| `NOETL_EVENT_BUS_WRITER_DIR` | unset | On-disk root for the log. ⚠ **pod-local unless a PVC is mounted** — the same trap as the durable eventlog dir above. |
+| `NOETL_EVENT_BUS_KV_DIR` | unset | On-disk root for KV. Same PVC caveat. |
+| `NOETL_EVENT_BUS_CURSOR_PERSIST_SECS` | — | How often consumer cursors are flushed. A longer interval widens the redelivery window after an unclean restart. |
 | `NOETL_EVENT_BUS_ACK_WAIT_SECS` | `30` | Redelivery window for an unacked claim. |
 | `NOETL_EVENT_BUS_CURSOR_FALLBACK` | unset | Where a consumer with no persisted cursor starts. |
 
@@ -551,13 +558,18 @@ worker pools — prod runs the writer as its own StatefulSet
 Two independent drain loops with an identical knob set and identical defaults.
 Neither is set in prod, so both run on the defaults below.
 
-| Variable (both families) | Default | Why |
+| Variable | Default | Why |
 | :-- | :-- | :-- |
-| `…_BATCH` | `200` | Pull-batch size, **clamped 1–1000** — an out-of-range value is silently clamped, not rejected. |
-| `…_TIMEOUT_MS` | `2000` | Pull-batch expiry wait. |
-| `…_IDLE_SLEEP_MS` | `500` | Sleep after an empty drain. |
-| `…_ERROR_BACKOFF_MS` | `2000` | Sleep after a failed drain. |
-| `…_CONSUMER` | per-loop constant | Durable consumer name. ⚠ Changing it starts a **new** consumer at the fallback position rather than resuming — the #166 Phase 5 shards depend on these names. |
+| `NOETL_MATERIALIZER_BATCH` | `200` | Pull-batch size, **clamped 1–1000** — an out-of-range value is silently clamped, not rejected. |
+| `NOETL_RESULT_MATERIALIZER_BATCH` | `200` | As above, result loop. |
+| `NOETL_MATERIALIZER_TIMEOUT_MS` | `2000` | Pull-batch expiry wait. |
+| `NOETL_RESULT_MATERIALIZER_TIMEOUT_MS` | `2000` | As above, result loop. |
+| `NOETL_MATERIALIZER_IDLE_SLEEP_MS` | `500` | Sleep after an empty drain. |
+| `NOETL_RESULT_MATERIALIZER_IDLE_SLEEP_MS` | `500` | As above, result loop. |
+| `NOETL_MATERIALIZER_ERROR_BACKOFF_MS` | `2000` | Sleep after a failed drain. |
+| `NOETL_RESULT_MATERIALIZER_ERROR_BACKOFF_MS` | `2000` | As above, result loop. |
+| `NOETL_MATERIALIZER_CONSUMER` | per-loop constant | Durable consumer name. ⚠ Changing it starts a **new** consumer at the fallback position rather than resuming — the #166 Phase 5 shards depend on these names. |
+| `NOETL_RESULT_MATERIALIZER_CONSUMER` | per-loop constant | As above, result loop. |
 | `NOETL_RESULT_MATERIALIZER_STREAM` | constant | Stream the result loop drains. |
 | `NOETL_MATERIALIZER_FAULT_FAIL_FIRST` | `0` | **Fault injection** — fails the first N drains deliberately. Non-zero in production would be a mistake. |
 
@@ -569,7 +581,8 @@ Neither is set in prod, so both run on the defaults below.
 | `NOETL_STATE_BUILDER_UNHEALTHY_SECS` | `45` | How long the drain may be continuously unable to serve before `/livez` fails. Sized **longer than the in-process self-heal window** so a transient consumer loss recovers without a restart while a wedge the self-heal cannot clear trips the k8s backstop (~45s + `periodSeconds`×`failureThreshold` ≈ 135s). Referenced by the liveness probe documented above. |
 | `NOETL_STATE_BUILDER_REBUILD_SECS` | `5` | Cold-rebuild retry interval. |
 | `NOETL_STATE_BUILDER_DURABLE` | off | Durable-consumer mode for the builder. |
-| `NOETL_STATE_BUILDER_DRIVE_RETRIES` / `_DRIVE_RETRY_MS` | unset | Retry budget when the drive asks for state the index has not caught up to — the `Incomplete` outcome, which is *"not yet knowable"*, not *"the chain is broken"*. |
+| `NOETL_STATE_BUILDER_DRIVE_RETRIES` | unset | Retry count when the drive asks for state the index has not caught up to — the `Incomplete` outcome, which is *"not yet knowable"*, not *"the chain is broken"*. |
+| `NOETL_STATE_BUILDER_DRIVE_RETRY_MS` | unset | Delay between those retries. |
 | `NOETL_OFFSERVER_SPINE_ORDER` | off | Spine causal-ordering mode ([#117](https://github.com/noetl/ai-meta/issues/117)). |
 | `NOETL_SINK_GATE_EVICTION` | off | `SinkGate` eviction primitive ([#199](https://github.com/noetl/ai-meta/issues/199)); default-off, not in prod. |
 

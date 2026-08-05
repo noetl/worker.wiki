@@ -529,6 +529,72 @@ for silent state loss.
 `NOETL_STATE_INDEX_MAX_EXECUTIONS` and `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY`
 exist in the same code path and are **not** set in prod.
 
+#### Embedded events-bus writer (`NOETL_EVENT_BUS_*`)
+
+Set only on the pod that **hosts** the writer. `NOETL_EVENT_BUS_HOST` is the
+master switch; the rest configure the faces it binds. None is set on the prod
+worker pools — prod runs the writer as its own StatefulSet
+(`noetl-cmdbus-writer`), so these are the in-process alternative.
+
+| Variable | Default | Why |
+| :-- | :-- | :-- |
+| `NOETL_EVENT_BUS_HOST` | off | Host the events-bus writer in this process. |
+| `NOETL_EVENT_BUS_INGEST_BIND` / `_CLAIM_BIND` / `_SSE_BIND` / `_KV_BIND` / `_WAL_BIND` / `_METRICS_BIND` | unset | Bind addresses for the six faces (9103/9104/9105/9107/9108/9106 in the deployed layout). |
+| `NOETL_EVENT_BUS_SHARD` | `0` | This writer's shard ordinal. |
+| `NOETL_EVENT_SHARD_COUNT` | `1` | Total event shards. |
+| `NOETL_EVENT_BUS_WRITER_DIR` / `_KV_DIR` | unset | On-disk roots for the log and KV. ⚠ **pod-local unless a PVC is mounted** — the same trap as the durable eventlog dir above. |
+| `NOETL_EVENT_BUS_ACK_WAIT_SECS` | `30` | Redelivery window for an unacked claim. |
+| `NOETL_EVENT_BUS_CURSOR_FALLBACK` | unset | Where a consumer with no persisted cursor starts. |
+
+#### Materializer tuning (`NOETL_MATERIALIZER_*`, `NOETL_RESULT_MATERIALIZER_*`)
+
+Two independent drain loops with an identical knob set and identical defaults.
+Neither is set in prod, so both run on the defaults below.
+
+| Variable (both families) | Default | Why |
+| :-- | :-- | :-- |
+| `…_BATCH` | `200` | Pull-batch size, **clamped 1–1000** — an out-of-range value is silently clamped, not rejected. |
+| `…_TIMEOUT_MS` | `2000` | Pull-batch expiry wait. |
+| `…_IDLE_SLEEP_MS` | `500` | Sleep after an empty drain. |
+| `…_ERROR_BACKOFF_MS` | `2000` | Sleep after a failed drain. |
+| `…_CONSUMER` | per-loop constant | Durable consumer name. ⚠ Changing it starts a **new** consumer at the fallback position rather than resuming — the #166 Phase 5 shards depend on these names. |
+| `NOETL_RESULT_MATERIALIZER_STREAM` | constant | Stream the result loop drains. |
+| `NOETL_MATERIALIZER_FAULT_FAIL_FIRST` | `0` | **Fault injection** — fails the first N drains deliberately. Non-zero in production would be a mistake. |
+
+#### State-builder tuning
+
+| Variable | Default | Why |
+| :-- | :-- | :-- |
+| `NOETL_STATE_BUILDER_CONSUMER` | constant | Durable consumer name; same rename caveat as above. |
+| `NOETL_STATE_BUILDER_UNHEALTHY_SECS` | `45` | How long the drain may be continuously unable to serve before `/livez` fails. Sized **longer than the in-process self-heal window** so a transient consumer loss recovers without a restart while a wedge the self-heal cannot clear trips the k8s backstop (~45s + `periodSeconds`×`failureThreshold` ≈ 135s). Referenced by the liveness probe documented above. |
+| `NOETL_STATE_BUILDER_REBUILD_SECS` | `5` | Cold-rebuild retry interval. |
+| `NOETL_STATE_BUILDER_DURABLE` | off | Durable-consumer mode for the builder. |
+| `NOETL_STATE_BUILDER_DRIVE_RETRIES` / `_DRIVE_RETRY_MS` | unset | Retry budget when the drive asks for state the index has not caught up to — the `Incomplete` outcome, which is *"not yet knowable"*, not *"the chain is broken"*. |
+| `NOETL_OFFSERVER_SPINE_ORDER` | off | Spine causal-ordering mode ([#117](https://github.com/noetl/ai-meta/issues/117)). |
+| `NOETL_SINK_GATE_EVICTION` | off | `SinkGate` eviction primitive ([#199](https://github.com/noetl/ai-meta/issues/199)); default-off, not in prod. |
+
+#### Chain-index rehydration
+
+Companions to the TTL / byte-ceiling bounds above — these govern the *refill*
+after an eviction, which is what makes bounding the index safe.
+
+| Variable | Default | Why |
+| :-- | :-- | :-- |
+| `NOETL_STATE_INDEX_REHYDRATE_BATCH` | `500` | Messages per refill pull, clamped 1–2000. |
+| `NOETL_STATE_INDEX_REHYDRATE_POLL_MS` | `300` | Poll interval, clamped 50–5000. |
+| `NOETL_STATE_INDEX_REHYDRATE_DEADLINE_MS` | `3000` | Wall-clock budget for one rehydrate. ⚠ Exceeding it yields an incomplete spine, so this trades latency against a `ColdRebuild`. |
+| `NOETL_STATE_INDEX_REHYDRATE_MAX_MESSAGES` | `100000` | Hard ceiling per rehydrate. |
+| `NOETL_STATE_INDEX_MAX_EXECUTIONS` | unset | Cap on executions held, alongside the byte ceiling. |
+| `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY` | unset | Parallel rehydrates. |
+
+#### Remaining
+
+| Variable | Default | Why |
+| :-- | :-- | :-- |
+| `NOETL_CONTAINER_COMPLETION_POLL` | off | Poll for container-step completion instead of waiting on the callback. |
+| `NOETL_SUBSCRIPTION_PATH` | unset | Subscription playbook path for the subscription runtime. |
+| `NOETL_STATE_AFFINITY_MAX_REDIRECTS`, `NOETL_STATE_AFFINITY_NAK_DELAY_MS` | — | Sub-knobs of the affinity policy. ⚠ **Read only by the unreachable `AffinityConfig::from_env`** — see the decorative-flag note above. |
+
 #### Bus source selectors and shard identity
 
 > Found 2026-08-05 by a second pass. The first pass matched only

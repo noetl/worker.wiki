@@ -1099,6 +1099,28 @@ Identity, etc.).
   the Deployment's image tag — a different representation, which can disagree
   with what is actually running.
 
+- **Silent-failure signals** — counters added 2026-08-05 closing the
+  warn/error-without-metric triage
+  ([#238](https://github.com/noetl/ai-meta/issues/238)). Each covers a path
+  that previously logged and counted nothing; all labelled sets are pinned at 0
+  at startup.
+
+  | metric | labels | what a non-zero value means |
+  | :-- | :-- | :-- |
+  | `noetl_worker_materializer_skipped_total` | — | **Data loss.** A drained message had no `event_id`, so it was never projected — **and was acked anyway**. Under `NOETL_EVENT_INGEST_PUBLISH_ONLY` the materializer is the sole writer of `noetl.event`, so the event is permanently absent from the durable log. The materializer's six other counters do not move on this path. |
+  | `noetl_worker_materializer_ack_failed_total` | `stage` | `non_event_batch` is the serious one: without that ack the batch **poison-loops forever**, so a sustained rate is a stalled materializer. `after_project` costs a redelivery, never a row. `per_handle` is a partial ack. |
+  | `noetl_worker_materializer_drain_failed_total` | — | Drain polls failing outright. A materializer that cannot drain is a durable log that stops being written. |
+  | `noetl_worker_ehdb_claim_reconnect_total` | `feed`, `reason` | Claim-coordinator reconnects. `feed=commands` stalls **dispatch**; `feed=events` stalls the **materializer**. One production pod logged 85 of these in 24 h with no metric at all before this. |
+  | `noetl_worker_claim_failed_total` | — | Commands whose claim failed and were nacked. ⚠ This path retries with **no backoff** ([#244](https://github.com/noetl/ai-meta/issues/244)), so a persistently failing command spins at full speed — measured at ~1000 log lines/second. The rate is the signal; the log flood is the symptom. |
+  | `noetl_worker_state_builder_replay_end_total` | `reason` | Why a cold-rebuild replay stopped. Three of the four (`complete`, `deadline`, `max_messages`) are ordinary termination; **`feed_error` means the rebuilt state is INCOMPLETE**. Read the ratio, not the count. |
+  | `noetl_worker_event_emit_failed_total` | `event_type` | An event was abandoned after its retry window. On the container-poll resume path a lost `call.done` means the execution never continues ([#227](https://github.com/noetl/ai-meta/issues/227)). |
+  | `noetl_worker_state_builder_drive_builds_total` | `outcome` | Seven outcomes, not the three an older doc comment claimed. `fallback_incomplete` and `served_shard_mismatch` are the interesting ones. |
+
+  Unlike the server, this crate builds its metrics **eagerly** in
+  `WorkerMetrics::new`, so an unlabelled metric is always present at 0 and
+  never absent-because-untouched. Verified against a released image: v5.105.0
+  declares 77 metrics and serves 45, with **zero** unlabelled-absent.
+
 - **Metrics**: Prometheus surface at `:9090/metrics` per
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Surface includes NATS pull rate, command claim outcomes, tool

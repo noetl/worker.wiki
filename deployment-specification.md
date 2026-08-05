@@ -504,13 +504,66 @@ builder's state is staged behind the server's `NOETL_STATE_BUILDER=offserver`.
 | `NOETL_STATE_BUILDER_TIMEOUT_MS` | `2000` | no | Pull-batch expiry wait. |
 | `NOETL_STATE_BUILDER_IDLE_SLEEP_MS` | `500` | no | Sleep when a drain comes back empty (keeps the idle loop off the CPU). |
 
+#### WAL chain-index bounds ([noetl/ai-meta#166](https://github.com/noetl/ai-meta/issues/166) Phase 1)
+
+> **Live in production on both system-pool shards and undocumented here until
+> 2026-08-05.** Found by diffing `env::var("NOETL_*")` call sites in
+> `worker@main` against this page.
+
+The chain index the builder caches is unbounded by default. That is what took
+the system pool to ~748 Mi steady and then OOM-killed it at a 768 Mi limit,
+wedging the off-server drive and stopping Muno turns and login
+([noetl/ai-meta#163](https://github.com/noetl/ai-meta/issues/163)). These three
+are the cure, and prod runs all of them.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_STATE_INDEX_TTL_SECS` | unset — **no TTL** | recommended | Evicts an execution's cached spine this many seconds after last use. Parsed as `u64`; **`0` or a non-numeric value is discarded and treated as unset**, i.e. unbounded — the failure is silent. **Prod: `900`.** |
+| `NOETL_STATE_INDEX_MAX_BYTES` | unset — **no ceiling** | recommended | Byte ceiling for the whole index; eviction is by least-recently-used above it. Same parse rule, same silent fallback to unbounded. **Prod: `268435456`** (256 MiB). |
+| `NOETL_STATE_INDEX_REHYDRATE_ON_MISS` | unset (off) | yes, with the two above | Truthy rebuilds a spine evicted by TTL/ceiling on the next reference. **Without it, bounding the index turns a memory problem into a correctness one** — an evicted execution simply misses. Set this whenever either bound is set. **Prod: `true`.** |
+
+The interaction is the part worth remembering: TTL and ceiling are safe *only*
+in combination with rehydrate-on-miss. Setting either bound alone trades an OOM
+for silent state loss.
+
+`NOETL_STATE_INDEX_MAX_EXECUTIONS` and `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY`
+exist in the same code path and are **not** set in prod.
+
+#### Events-bus addresses (post-T5)
+
+Also live on both system-pool shards and previously undocumented. Both are read
+as trimmed strings and an **empty value is filtered to `None`**, so a blank
+setting is indistinguishable from unset.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EVENT_BUS_CLAIM_ADDR` | unset | yes, in prod | Materializer's claim face on the writer. **Prod: `noetl-cmdbus-writer-0.noetl.svc.cluster.local:9104`.** |
+| `NOETL_EVENT_BUS_WAL_ADDR` | unset | yes, in prod | WAL fan-out the state builder drains. **Prod: `…:9108`.** |
+
+#### Result staging identity
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_RESULT_CELL_REGION` | `local` | no | Region label on minted result references. Defaulting silently to `local` in a real region makes references look local-tier. **Prod: `usc1`** on the server and both system pools. |
+| `NOETL_RESULT_PRODUCER_STAGE` | unset (off) | no | Truthy enables the producer-stage result path. **Prod: `true`** on `noetl-worker-rust` and both system pools. |
+
+#### Internal API token
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_INTERNAL_API_TOKEN` | unset | yes, for system pools | Bearer credential for the server's `/api/internal/*` routes, which is how workers reach `noetl.*` at all (`agents/rules/data-access-boundary.md`). Set on both system pools in prod. **Supply from a K8s Secret**; value deliberately not recorded here. |
+
 **State-builder metrics** (`:9090/metrics`):
 `noetl_worker_state_builder_wal_events_total` (events consumed from the WAL — the
 WAL-read proof, RFC tenet 5) · `noetl_worker_state_builder_event_scans_total`
 (`noetl.event` scans the builder issued — the **no-scan proof**, RFC tenet 3;
 stays **0**) · `noetl_worker_state_builder_builds_total{outcome=cache_hit|incremental|cold_rebuild|incomplete}`
 (cache effectiveness + correctness) · `noetl_worker_state_builder_chain_hops`
-(chain-walk depth per cold rebuild).
+(chain-walk depth per cold rebuild) · **`noetl_worker_state_builder_build_duration_seconds{outcome=…}`** — build
+latency by the same four outcomes, new in **v5.96.0**. Until it shipped the
+counter said which path a build took and nothing said what it cost, which is
+why [#156](https://github.com/noetl/ai-meta/issues/156) could quantify the
+per-hop floor in kind and not on prod.
 
 ### Object-store state-shard writer ([noetl/ai-meta#166](https://github.com/noetl/ai-meta/issues/166) Phase 2 — shadow)
 

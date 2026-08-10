@@ -529,7 +529,7 @@ for silent state loss.
 `NOETL_STATE_INDEX_MAX_EXECUTIONS` and `NOETL_STATE_INDEX_REHYDRATE_CONCURRENCY`
 exist in the same code path and are **not** set in prod.
 
-#### EHDB tier drivers (`NOETL_EHDB_*`) — all default-off, none in prod
+#### EHDB tier drivers (`NOETL_EHDB_*`) — default-off; **four tiers now `shadow` in prod**
 
 > Documented 2026-08-05. These were invisible to three earlier sweeps because
 > their names live in **constants** (`pub const EHDB_KV_MODE_ENV: &str =
@@ -537,8 +537,40 @@ exist in the same code path and are **not** set in prod.
 > literal inside the call sees nothing.
 
 EHDB's storage tiers are selected per tier, not by one switch. Every one
-defaults to off; **none is set on any prod workload**. The bus is live in prod;
-the storage tiers are not ([ehdb#241](https://github.com/noetl/ehdb/issues/241)).
+defaults to off.
+
+> **Updated 2026-08-10 — the "none in prod" statement above was true until this
+> date and is no longer.** `NOETL_EHDB_{ENABLED,MODE,CLIENT_ROLE,LOCAL_REFERENCE_LOG}`
+> plus `EVENTLOG`/`PROJECTION`/`KV`/`OBJECT` = `shadow` are now set on the three
+> prod data-plane worker Deployments (`noetl-worker-rust`,
+> `noetl-worker-system-pool`, `noetl-worker-system-pool-shard1`).
+> `NOETL_EHDB_VECTOR` remains off — it has no live call site.
+>
+> **Shadow only. No tier serves anything**: it is a dual-write plus parity compare
+> and never touches the authoritative path. Prod parity is holding (`mirrored` /
+> `materialized`, `last_degraded 0`, **zero `parity_mismatch`**).
+>
+> Shadow runs on the **worker Deployments**, not the writer, because the mirror
+> seams fire per-worker on that worker's own activity; the writer claims only
+> `commands.cmdbus.>` and would mirror nothing. It needs **no PVC** — the live path
+> passes `authoritative_sequence: None`, so parity rests on the engine's own count
+> and monotonic-order invariant, and a fresh log after a restart is correct.
+> Durable storage is a **`primary`** concern, and `primary` is where the writer's
+> PVC comes in.
+>
+> ⚠ **Do not set any tier to `primary`.** `runtime_hook_env` arms the live mirror
+> **only** in `shadow` — `off` and `primary` both return `None` — and
+> `serve_primary_cycle` has no runtime caller (only `ehdb-selfcheck`). Measured in
+> kind on one binary under identical load: `shadow` → **30** events mirrored,
+> `primary` → **0**. A primary flip today disarms the mirror and serves nothing
+> ([ai-meta#247](https://github.com/noetl/ai-meta/issues/247)).
+>
+> ⚠ Prod workers run `ephemeral-storage: 1Gi` (request = limit) and
+> `local_reference` is an **unbounded pod-local JSONL** log — the 8 MiB segment
+> rotation belongs to `durable_segment`, not this backend. Watch `df -h /tmp`.
+
+The bus has been live in prod since T5; the storage tiers are shadow-only
+([ehdb#241](https://github.com/noetl/ehdb/issues/241)).
 
 | Variable | Purpose |
 | :-- | :-- |
@@ -678,6 +710,8 @@ after an eviction, which is what makes bounding the index safe.
 | :-- | :-- | :-- |
 | `NOETL_CONTAINER_COMPLETION_POLL` | off | Poll for container-step completion instead of waiting on the callback. |
 | `NOETL_SUBSCRIPTION_PATH` | unset | Subscription playbook path for the subscription runtime. |
+| `NOETL_CLAIM_DEAD_LETTER` | off | Park a command the claim path can never resolve (server returns `404`) instead of retrying it forever. Off = the pre-fix behaviour: an unresolvable command is retried indefinitely and, in enough quantity, starves the pool of claim slots — the [ai-meta#249](https://github.com/noetl/ai-meta/issues/249) wedge, reproduced with 6 poison commands (+13 failures / 0 successes while healthy work sat `RUNNING`). On = the command is acked and counted on `noetl_worker_claim_dead_lettered_total`. **Never a silent drop** — parking is recorded at `ERROR` with the command id. |
+| `NOETL_PROVIDER_ERROR_TERMINATES` | off | Treat an MCP provider result carrying `isError` as a **terminal step failure** (`call.error` + `command.failed`) instead of `call.done` + `command.completed(success)`. Off = the [ai-meta#246](https://github.com/noetl/ai-meta/issues/246) behaviour, where a provider that failed on credentials or an API error still advanced the DAG down its success arc. ⚠ Enabling this is a real semantics change: playbooks that today continue past a failed provider hop will begin failing. Releases a pending sink-gate entry (`released_provider_error`) so the terminal path cannot leak an eviction block. |
 | `NOETL_STATE_AFFINITY_MAX_REDIRECTS`, `NOETL_STATE_AFFINITY_NAK_DELAY_MS` | — | Sub-knobs of the affinity policy. ⚠ **Read only by the unreachable `AffinityConfig::from_env`** — see the decorative-flag note above. |
 
 #### Bus source selectors and shard identity

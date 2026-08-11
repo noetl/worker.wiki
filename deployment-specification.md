@@ -646,6 +646,21 @@ what keeps `primary` demoting and the flag-off path byte-identical.
 | `NOETL_EHDB_TIER_SERVICE_ADDR` | unset | **Client side** (workers). `host:port` of the writer's tier service; accepts DNS names, not only IP literals ([worker#257](https://github.com/noetl/worker/pull/257)). Unparseable ⇒ fail closed, never a default address. |
 | `NOETL_EHDB_TIER_SERVICE_TIMEOUT_MS` | `2000` | Client request timeout. Also the cost of the **one-operation lag**: the first append after the service dies pays this before demoting. That request is *slower*, not wrong — the incumbent still answers it. |
 
+**Authoritative event identity** ([ai-meta#258](https://github.com/noetl/ai-meta/issues/258)).
+
+| Variable | Default | Purpose |
+| :-- | :-- | :-- |
+| `NOETL_EHDB_AUTHORITATIVE_ID_STAMP` | `false` | Write the **server-assigned** `event_id` into a mirrored payload the producer left without one. Five live emit paths (`spool_runtime` ×2, `subscription` ×2) send `event_id: None` and let the server assign a snowflake, so the mirrored copy of those events carries no identity and cannot be matched against `noetl.event` at all. Off ⇒ those records are mirrored unidentified, recorded as `authoritative_id{outcome="unstamped"}` rather than passing silently. **A producer-supplied id is never overwritten** in either state — a stamp that overwrote one would make the two stores agree by construction. |
+
+The verdict rides the tier's existing family as
+`noetl_ehdb_eventlog_ops_total{operation="authoritative_id"}`, with outcomes
+`agreed` / `stamped` / `unstamped` / `disagreed` / `not_json` / `not_supplied`.
+`disagreed` is a real cross-store identity divergence caught at the append site.
+Count, ordering and payload parity against the authoritative log are **not**
+checked here — they are compared server-side
+([noetl/server#343](https://github.com/noetl/server/pull/343)), because per
+`data-access-boundary.md` the worker may not read `noetl.*`.
+
 Per-tier limits and tuning, same default-off caveat:
 
 | Variable | Tier |

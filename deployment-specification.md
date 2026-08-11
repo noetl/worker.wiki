@@ -558,12 +558,39 @@ defaults to off.
 > Durable storage is a **`primary`** concern, and `primary` is where the writer's
 > PVC comes in.
 >
-> ⚠ **Do not set any tier to `primary`.** `runtime_hook_env` arms the live mirror
-> **only** in `shadow` — `off` and `primary` both return `None` — and
-> `serve_primary_cycle` has no runtime caller (only `ehdb-selfcheck`). Measured in
-> kind on one binary under identical load: `shadow` → **30** events mirrored,
-> `primary` → **0**. A primary flip today disarms the mirror and serves nothing
-> ([ai-meta#247](https://github.com/noetl/ai-meta/issues/247)).
+> ⚠ **Do not set any tier to `primary`** — but the reason changed on 2026-08-11,
+> and the old reason is no longer true.
+>
+> **Superseded (was true until [ai-meta#247](https://github.com/noetl/ai-meta/issues/247)):**
+> `runtime_hook_env` armed the mirror only in `shadow`, so selecting `primary`
+> silently *disarmed* verification — measured in kind on one binary under
+> identical load, `shadow` mirrored **30** events and `primary` mirrored **0**.
+>
+> **Now:** `runtime_hook_env` arms the mirror for **both** `shadow` and `primary`
+> (arming is monotonic — it can only add mirroring), and the **event-log** tier
+> has a real authoritative serve path on the append path, gated by
+> [`primary_serve::decide`](https://github.com/noetl/worker/blob/main/src/ehdb/primary_serve.rs).
+> Serving requires **three** conditions, not one: the tier is `primary`, a
+> **durable tier service is reachable**, and parity held on this operation. Any
+> missing condition demotes to the incumbent and records
+> `primary_unavailable` — never a silent wrong answer, never a failed caller.
+>
+> The remaining reason not to flip is operational, not structural: **no tier is
+> `primary` in any environment**, the tier-service address is set nowhere, and
+> the prod path has never been exercised. `warn_primary_not_wired` still fires
+> for every tier, since only the event log has a serve path today.
+> See [Umbrella: EHDB Primary Serve Path](https://github.com/noetl/ai-meta/wiki/Umbrella-EHDB-Primary-Serve)
+> ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
+>
+> ⚠ **Reachability is measured, never assumed, and never inferred from a clock.**
+> It is derived from real tier-service operations — the append *is* the probe —
+> and a demotion stays in force until a real operation **succeeds**. A lapsed
+> cooldown permits a **retry**; it does not restore belief. (Before
+> [worker#262](https://github.com/noetl/worker/pull/262) it did, so five seconds
+> after a tier service died the tier decided it was authoritative again with
+> nothing having contacted it.) A service that answers but **rejects** a record
+> is reachable — that is a data problem, and demoting there would let one
+> poisoned payload disable authoritative serving platform-wide.
 >
 > ⚠ Prod workers run `ephemeral-storage: 1Gi` (request = limit) and
 > `local_reference` is an **unbounded pod-local JSONL** log — the 8 MiB segment
@@ -584,6 +611,17 @@ The bus has been live in prod since T5; the storage tiers are shadow-only
 | `NOETL_EHDB_VECTOR` | driver for the **vector** tier |
 | `NOETL_EHDB_LOCAL_REFERENCE_LOG` | local reference-log mode |
 | `NOETL_EHDB_TENANT`, `NOETL_EHDB_NAMESPACE` | scoping for the Flight SQL surface |
+
+**Writer-fronted tier service** ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
+Unset everywhere today; the client is a strict no-op without an address, which is
+what keeps `primary` demoting and the flag-off path byte-identical.
+
+| Variable | Default | Purpose |
+| :-- | :-- | :-- |
+| `NOETL_EHDB_TIER_SERVICE_BIND` | unset | **Server side** (the writer). `host:port` to serve the tier protocol on. Unset ⇒ no listener. |
+| `NOETL_EHDB_TIER_SERVICE_DIR` | unset | **Server side.** Directory backing the tier store. ⚠ **Pod-local unless a PVC is mounted** — the same caveat as the durable event log, and it matters more here because `primary` serves *from* this store. |
+| `NOETL_EHDB_TIER_SERVICE_ADDR` | unset | **Client side** (workers). `host:port` of the writer's tier service; accepts DNS names, not only IP literals ([worker#257](https://github.com/noetl/worker/pull/257)). Unparseable ⇒ fail closed, never a default address. |
+| `NOETL_EHDB_TIER_SERVICE_TIMEOUT_MS` | `2000` | Client request timeout. Also the cost of the **one-operation lag**: the first append after the service dies pays this before demoting. That request is *slower*, not wrong — the incumbent still answers it. |
 
 Per-tier limits and tuning, same default-off caveat:
 
@@ -1148,6 +1186,7 @@ Identity, etc.).
   | `noetl_worker_claim_failed_total` | — | Commands whose claim failed and were nacked. ⚠ This path retries with **no backoff** ([#244](https://github.com/noetl/ai-meta/issues/244)), so a persistently failing command spins at full speed — measured at ~1000 log lines/second. The rate is the signal; the log flood is the symptom. |
   | `noetl_worker_state_builder_replay_end_total` | `reason` | Why a cold-rebuild replay stopped. Three of the four (`complete`, `deadline`, `max_messages`) are ordinary termination; **`feed_error` means the rebuilt state is INCOMPLETE**. Read the ratio, not the count. |
   | `noetl_worker_event_emit_failed_total` | `event_type` | An event was abandoned after its retry window. On the container-poll resume path a lost `call.done` means the execution never continues ([#227](https://github.com/noetl/ai-meta/issues/227)). |
+  | `noetl_ehdb_dataplane_ops_total{operation="reachability"}` | `outcome` | Whether the EHDB tier service was **reached** on a real operation. `unreachable` is a transport failure and **demotes** the tier; `reached` / `rejected` promote it (a service that answers, even to refuse a record, has been reached). This is the *input* to the serve decision, so it is the series that explains a `primary_unavailable`. ⚠ **Deliberately not pinned at 0** — it is only reachable from a configured tier client, which keeps the flag-off path's `/metrics` byte-identical; absence here correctly means "no tier op has ever run". |
   | `noetl_worker_state_builder_drive_builds_total` | `outcome` | Seven outcomes, not the three an older doc comment claimed. `fallback_incomplete` and `served_shard_mismatch` are the interesting ones. |
 
   Unlike the server, this crate builds its metrics **eagerly** in

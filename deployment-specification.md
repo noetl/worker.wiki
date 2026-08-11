@@ -577,10 +577,33 @@ defaults to off.
 >
 > The remaining reason not to flip is operational, not structural: **no tier is
 > `primary` in any environment**, the tier-service address is set nowhere, and
-> the prod path has never been exercised. `warn_primary_not_wired` still fires
-> for every tier, since only the event log has a serve path today.
+> the prod path has never been exercised.
 > See [Umbrella: EHDB Primary Serve Path](https://github.com/noetl/ai-meta/wiki/Umbrella-EHDB-Primary-Serve)
 > ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
+>
+> ⚠ **Only the event-log tier can be flipped today.** `kv`, `object`,
+> `projection` and `vector` have a `serve_primary_cycle`, but its only caller is
+> `bin/ehdb-selfcheck`, so setting them `primary` cannot change what any caller
+> receives — it is a no-op with a warning. The RFC's suggested cutover order
+> (KV first, event-log last) describes a *desired* blast-radius order, **not a
+> runnable one**: the only wired tier is the one it names last. Wiring the other
+> four is unstarted work, tracked on
+> [ai-meta#257](https://github.com/noetl/ai-meta/issues/257).
+>
+> The flip-time signal says which case a tier is in — one line and one
+> `operation="runtime_hook"` counter increment per tier per process
+> ([ai-meta#259](https://github.com/noetl/ai-meta/issues/259) corrected these;
+> the old text told operators a *serving* tier was inert, at the exact moment
+> they were running a cutover):
+>
+> | `outcome` | level | meaning | operator response |
+> | :-- | :-- | :-- | :-- |
+> | `primary_not_wired` | WARN | tier has no runtime serve path (`kv` / `object` / `projection` / `vector`) | nothing was promoted; flipping again will not help |
+> | `primary_no_tier_service` | WARN | serve path exists, `NOETL_EHDB_TIER_SERVICE_ADDR` unset | set the address; until then every op demotes (`no_durable_service`) |
+> | `primary_armed` | INFO | serve path armed and a tier service is configured | watch `served_primary` against `parity_diverged` / `no_durable_service` |
+>
+> `primary_armed` is **not** a claim that the tier is serving — reachability and
+> per-op parity are only knowable per operation. It says the flip was accepted.
 >
 > ⚠ **Reachability is measured, never assumed, and never inferred from a clock.**
 > It is derived from real tier-service operations — the append *is* the probe —

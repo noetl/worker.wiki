@@ -568,16 +568,42 @@ defaults to off.
 >
 > **Now:** `runtime_hook_env` arms the mirror for **both** `shadow` and `primary`
 > (arming is monotonic — it can only add mirroring), and the **event-log** tier
-> has a real authoritative serve path on the append path, gated by
+> has a real authoritative serve path gated by
 > [`primary_serve::decide`](https://github.com/noetl/worker/blob/main/src/ehdb/primary_serve.rs).
 > Serving requires **three** conditions, not one: the tier is `primary`, a
 > **durable tier service is reachable**, and parity held on this operation. Any
 > missing condition demotes to the incumbent and records
 > `primary_unavailable` — never a silent wrong answer, never a failed caller.
 >
-> The remaining reason not to flip is operational, not structural: **no tier is
-> `primary` in any environment**, the tier-service address is set nowhere, and
-> the prod path has never been exercised.
+> ⚠ **Which append path carries the decision depends on how the tier is
+> configured — and the serve-ready configuration is not the default one.**
+> `decide` has **three** call sites, and no single one of them covers every
+> configuration:
+>
+> | call site | reached when |
+> | :-- | :-- |
+> | `eventlog::mirror_live_event` (this worker's own hook) | `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE=worker` — the default. `server` **disarms the hook before the tier mode is consulted**, so this site never runs there |
+> | `metrics_server::ehdb_tier_append_handler`, `Resolution::Local` branch | `NOETL_EHDB_TIER_QUERY_SOURCE=local` — the default |
+> | `eventlog::serve_service_append`, the `Resolution::Service` branch of the same handler | `NOETL_EHDB_TIER_QUERY_SOURCE=service` |
+>
+> **Superseded (was true until worker `8d46b33`, 2026-08-12):** earlier text
+> here described the serve path as riding the append path *without* naming which
+> one, which read as "any `primary` flip serves". On
+> `MIRROR_SOURCE=server` + `TIER_QUERY_SOURCE=service` — the only configuration
+> on which the tier is both **complete** (#258) and **not per-pod fragments**
+> (#257 PR 4) — the flip reached **neither** of the first two sites. It produced
+> `served_primary = 0`, in fact the whole `noetl_ehdb_eventlog_ops_total` family
+> **absent**, and no log line, while events flowed and landed correctly. The
+> third site closes that; a property test walks all eight input combinations and
+> asserts its verdict equals `decide`'s, so the sites cannot drift apart about
+> what `primary` means.
+>
+> The remaining reasons not to flip are operational, not structural: **no tier is
+> `primary` in any environment**, the tier-service address is set nowhere,
+> `NOETL_EHDB_TIER_QUERY_SOURCE` is unset everywhere (so a flip today would serve
+> from per-pod fragments — see its row below), and the prod path has never been
+> exercised. The full precondition list is
+> [`playbooks/257-serve-readiness/GO-LIVE.md`](https://github.com/noetl/ai-meta/blob/main/playbooks/257-serve-readiness/GO-LIVE.md).
 > See [Umbrella: EHDB Primary Serve Path](https://github.com/noetl/ai-meta/wiki/Umbrella-EHDB-Primary-Serve)
 > ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
 >
@@ -595,6 +621,21 @@ defaults to off.
 > ([ai-meta#259](https://github.com/noetl/ai-meta/issues/259) corrected these;
 > the old text told operators a *serving* tier was inert, at the exact moment
 > they were running a cutover):
+>
+> ⚠ **Not yet released.** The three-outcome table below is
+> [worker#263](https://github.com/noetl/worker/pull/263), which is **open and
+> unmerged**. A binary built from `main` today records only the single
+> `primary_not_wired` outcome. Check `noetl_worker_build_info{version}` against
+> the release that carries #263 before reading these outcomes as current.
+>
+> ⚠ **And it fires from `runtime_hook_env`, which
+> `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE=server` disarms.** On the serve-ready
+> configuration this signal is *unreachable* — so it cannot mislead there, but
+> it also says nothing there, and its silence is not evidence of anything. It is
+> the signal for the `MIRROR_SOURCE=worker` configuration. On the serve-ready
+> one, read `serve_state` and the transition log line instead (below). Landing
+> #263 would **not** have made a `primary` flip serve: the same disarm routes
+> around both the warning and the first serve call site.
 >
 > | `outcome` | level | meaning | operator response |
 > | :-- | :-- | :-- | :-- |
@@ -645,6 +686,88 @@ what keeps `primary` demoting and the flag-off path byte-identical.
 | `NOETL_EHDB_TIER_SERVICE_DIR` | unset | **Server side.** Directory backing the tier store. ⚠ **Pod-local unless a PVC is mounted** — the same caveat as the durable event log, and it matters more here because `primary` serves *from* this store. |
 | `NOETL_EHDB_TIER_SERVICE_ADDR` | unset | **Client side** (workers). `host:port` of the writer's tier service; accepts DNS names, not only IP literals ([worker#257](https://github.com/noetl/worker/pull/257)). Unparseable ⇒ fail closed, never a default address. |
 | `NOETL_EHDB_TIER_SERVICE_TIMEOUT_MS` | `2000` | Client request timeout. Also the cost of the **one-operation lag**: the first append after the service dies pays this before demoting. That request is *slower*, not wrong — the incumbent still answers it. |
+| `NOETL_EHDB_TIER_QUERY_SOURCE` | `local` | **Which store this worker's tier route reads from and appends to** ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4). `local` (default) uses this pod's own tier store. `service` resolves through the writer's tier service at `NOETL_EHDB_TIER_SERVICE_ADDR`. ⚠ **This IS flip precondition P3** — see the note below. Unrecognised values resolve to `local`. |
+
+⚠ **`local` at more than one replica is not one tier — it is N disjoint
+fragments, and this is the single most consequential thing on this page.** The
+server's mirror hop resolves the pool's ClusterIP Service, so each event lands
+on whichever pod that hop reached. Measured at three replicas: one execution's
+13 events read back as **0 / 13 / 0** records, and all three replicas labelled
+their answer `local`. The cross-store comparator, pinned at each pod in turn,
+returned `divergent` / `match` / `divergent` for the same execution. **Two
+thirds of reads report the tier as empty while one third reports a clean
+full-set match** — so a single-replica sample has a 1-in-3 chance of reading the
+full set and declaring success. Prod runs multiple replicas.
+
+Setting `service` on **every** replica makes the tier one store by construction:
+the same three replicas then read 13 / 13 / 13 with `match` from each, and the
+pod-local stores stay empty because nothing is written to them.
+
+Failure behaviour is deliberately asymmetric, so a misconfiguration cannot
+degrade quietly into the fragmented state:
+
+| situation | behaviour |
+| :-- | :-- |
+| `service`, address set, service unusable | **fails loud** — `503`. It does *not* fall back to local |
+| `service`, no address set | downgrades to `local` with a **WARN**, recorded as `downgraded_local` |
+| `service`, address malformed | disables the read path (`misconfigured`) rather than being ignored |
+
+Point `NOETL_EHDB_TIER_SERVICE_ADDR` at the writer's **stable per-pod DNS**
+(`noetl-cmdbus-writer-0.noetl.svc.cluster.local:9110`), never the headless
+Service — that round-robins, and the premise is one process.
+
+Attribution rides
+`noetl_worker_ehdb_query_ops_total{operation="tier_query_source.read"}` with
+outcomes `service` / `downgraded_local` / `misconfigured`.
+
+⚠ **The label alone is not evidence.** A defect can keep `tier_query_source:
+service` truthful-looking while serving the pod-local store — one mutation did
+exactly that, passing the label check and failing only the data checks.
+**Compare counts, not labels.**
+
+**Tier-route reply fields.** `GET|POST /ehdb/tiers/{tier}` carries two fields
+that exist so an operator can read the serve decision from something that
+**cannot be absent the way a metric can** (`Registry::gather` prunes empty
+families, so a labelled series does not exist until it fires):
+
+| field | tiers | values |
+| :-- | :-- | :-- |
+| `tier_query_source` | all | `local` / `service` — which store answered. Necessary for attribution, insufficient as proof; see the warning above |
+| `serve_state` | **event log only** — a bare `serve_state` on a `kv` body would describe the wrong thing | `served_primary` / `not_primary` / `no_durable_service` / `parity_diverged` / `unknown` |
+
+⚠ **`unknown` is a real answer and is not `not_primary`.** It means *this pod
+has decided nothing* — it received none of the execution's appends, because the
+server's mirror hop resolved to a different replica. Expect `served_primary` on
+the replicas that received appends and `unknown` on the rest; in the three-replica
+rehearsal that was 1–2 of 3 per execution. Requiring all replicas to report
+`served_primary` would be asserting a property of kube-proxy.
+
+Do **not** read `serve_state` as parity. It is the tier's authority to answer;
+cross-store parity against `noetl.event` is the server comparator's job.
+
+The matching transition log line is emitted **once per transition, in both
+directions** — not per append, because an append happens 13 times per execution
+and a line on each is a line nobody reads, which is operationally the same as
+the no-line state this was added to fix:
+
+```
+NOETL_EHDB_EVENTLOG=primary IS SERVING: the event-log tier answered
+authoritatively through the writer-fronted tier service
+    serve_state="served_primary" outcome="served_primary"
+
+NOETL_EHDB_EVENTLOG=primary is NOT serving — the incumbent answers
+(demoted: no_durable_service)
+    serve_state="no_durable_service" outcome="unavailable"
+```
+
+The serve series is **pinned at 0** at the bind site of the route carrying
+server-authored appends, gated on EHDB enabled + tier not `off`, on **both**
+`shadow` and `primary` — so the flip changes values, never which series exist,
+and a disabled build's `/metrics` stays byte-identical. Seven outcomes:
+`mirrored` / `parity_mismatch` / `primary_divergence` / `primary_unavailable` /
+`rejected` / `served_primary` / `unavailable`. **`served_primary 0` means "did
+not serve"; the family absent means "this binary predates the serve path"** —
+and `noetl_worker_build_info{version}` answers which.
 
 **Authoritative event identity** ([ai-meta#258](https://github.com/noetl/ai-meta/issues/258)).
 
@@ -1245,6 +1368,55 @@ Identity, etc.).
   so a worker with EHDB off (the default) emits a byte-identical
   `/metrics`. Each query also rides an `ehdb.query` tracing span
   carrying `execution_id`.
+- **EHDB tier service — the server half**
+  ([noetl/ai-meta#260](https://github.com/noetl/ai-meta/issues/260)):
+  the writer-fronted face on `:9110` that `primary` promotes to
+  authoritative. Until #260 it recorded **nothing** — its whole
+  observability was four `tracing` lines, three on failure paths — so
+  the only prod-side signal was a demotion counter recorded by the
+  *client*, which cannot tell an unhealthy service from an unhealthy
+  network.
+
+  | metric | labels | what it says |
+  | :-- | :-- | :-- |
+  | `noetl_ehdb_dataplane_ops_total{operation="tier_service.<op>"}` | `outcome` | One per handled request. `<op>` ∈ `health` / `append` / `read_execution` / `scan` / `unsupported` / `conn`. Deliberately the same family as `tier_client.<op>`, so a prefix match puts both halves of one request side by side. |
+  | `noetl_ehdb_tier_service_duration_seconds` | `operation` | Request latency histogram. Incremented by the **same function** as the counter, so the two cannot drift apart. Measures decode → store → encode, excluding the frame read and write, which are dominated by how fast the caller is. |
+  | `noetl_ehdb_tier_service_store_appends_total` | — | Records this process has written. A counter, so a restart reads as a reset rather than a plateau. |
+  | `noetl_ehdb_tier_service_store_sequence` | — | Highest global sequence the store holds — "does the tier I am about to promote actually contain anything", answerable **without** reading it. Sampled at startup, so a restart in front of a populated store does not read as empty. |
+  | `noetl_ehdb_tier_service_store_bytes` | — | Store size on disk, sampled at startup and after each append. |
+
+  **Outcomes**, and the one distinction that matters for alerting:
+  `ok` / `hit` / `miss` / `invalid` / `unavailable` / `error` /
+  `unsupported`, plus `accepted` / `closed` / `protocol_error` /
+  `write_error` / `accept_error` on `conn`. `degraded` is **not**
+  `!ok` — a malformed request is `ok=false, degraded=false` (the
+  caller got a correct refusal; the service is fine), while
+  `unavailable` and `error` are degraded because a tier promoted here
+  could not answer. **Alert on `degraded`, never on `!ok`**, or a
+  client sending bad frames pages someone.
+
+  On reads, `hit` vs `miss` is the load-bearing pair: an all-`miss`
+  read stream means the store is serving, and empty.
+
+  ⚠ **These ARE pinned at 0 — but only once the listener binds.** All
+  20 series are created at 0 from a single call site immediately after
+  the bind in `event_bus.rs`, and below that bind the pin is
+  unconditional: not gated on a store being configured, on tier mode,
+  or on any `NOETL_EHDB_*`. (A pin inside a config branch is not a pin
+  — [server#315](https://github.com/noetl/server/pull/315) shipped that
+  mistake and left its skip reasons absent on exactly the configuration
+  worth debugging.) With `NOETL_EHDB_TIER_SERVICE_BIND` unset nothing
+  is pinned and `/metrics` is byte-identical to a build without the
+  module, which is correct: absence then means *this process has no
+  tier service*, and `noetl_worker_build_info{version}` above answers
+  "is this binary too old to have the metric".
+
+  Hosted by the process that sets `NOETL_EVENT_BUS_HOST` — the
+  **writer**, not an ordinary worker pod — because that is the process
+  holding the durable RWO volumes. The writer's Service already
+  publishes `:9090`, so this needs **no** PodMonitoring change;
+  [noetl/ops#255](https://github.com/noetl/ops/pull/255) only has to be
+  applied.
 - **Materializer / consumer lag** — `ehdb_events_group_lag{group}`,
   exposed by the **EHDB writer**, not by the worker.
 

@@ -586,7 +586,7 @@ defaults to off.
 > | `metrics_server::ehdb_tier_append_handler`, `Resolution::Local` branch | `NOETL_EHDB_TIER_QUERY_SOURCE=local` — the default |
 > | `eventlog::serve_service_append`, the `Resolution::Service` branch of the same handler | `NOETL_EHDB_TIER_QUERY_SOURCE=service` |
 >
-> **Superseded (was true until worker `8d46b33`, 2026-08-12):** earlier text
+> **Superseded (was true until worker `8d46b33`, [worker#273](https://github.com/noetl/worker/pull/273), 2026-08-12):** earlier text
 > here described the serve path as riding the append path *without* naming which
 > one, which read as "any `primary` flip serves". On
 > `MIRROR_SOURCE=server` + `TIER_QUERY_SOURCE=service` — the only configuration
@@ -686,7 +686,7 @@ what keeps `primary` demoting and the flag-off path byte-identical.
 | `NOETL_EHDB_TIER_SERVICE_DIR` | unset | **Server side.** Directory backing the tier store. ⚠ **Pod-local unless a PVC is mounted** — the same caveat as the durable event log, and it matters more here because `primary` serves *from* this store. |
 | `NOETL_EHDB_TIER_SERVICE_ADDR` | unset | **Client side** (workers). `host:port` of the writer's tier service; accepts DNS names, not only IP literals ([worker#257](https://github.com/noetl/worker/pull/257)). Unparseable ⇒ fail closed, never a default address. |
 | `NOETL_EHDB_TIER_SERVICE_TIMEOUT_MS` | `2000` | Client request timeout. Also the cost of the **one-operation lag**: the first append after the service dies pays this before demoting. That request is *slower*, not wrong — the incumbent still answers it. |
-| `NOETL_EHDB_TIER_QUERY_SOURCE` | `local` | **Which store this worker's tier route reads from and appends to** ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4). `local` (default) uses this pod's own tier store. `service` resolves through the writer's tier service at `NOETL_EHDB_TIER_SERVICE_ADDR`. ⚠ **This IS flip precondition P3** — see the note below. Unrecognised values resolve to `local`. |
+| `NOETL_EHDB_TIER_QUERY_SOURCE` | `local` | **Which store this worker's tier route reads from and appends to** ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4; introduced by [worker#272](https://github.com/noetl/worker/pull/272), server half [server#347](https://github.com/noetl/server/pull/347)). `local` (default) uses this pod's own tier store. `service` resolves through the writer's tier service at `NOETL_EHDB_TIER_SERVICE_ADDR`. ⚠ **This IS flip precondition P3** — see the note below. Unrecognised values resolve to `local`. |
 
 ⚠ **`local` at more than one replica is not one tier — it is N disjoint
 fragments, and this is the single most consequential thing on this page.** The
@@ -725,7 +725,7 @@ service` truthful-looking while serving the pod-local store — one mutation did
 exactly that, passing the label check and failing only the data checks.
 **Compare counts, not labels.**
 
-**Tier-route reply fields.** `GET|POST /ehdb/tiers/{tier}` carries two fields
+**Tier-route reply fields** (`tier_query_source` from [worker#272](https://github.com/noetl/worker/pull/272); `serve_state` from [worker#273](https://github.com/noetl/worker/pull/273)). `GET|POST /ehdb/tiers/{tier}` carries two fields
 that exist so an operator can read the serve decision from something that
 **cannot be absent the way a metric can** (`Registry::gather` prunes empty
 families, so a labelled series does not exist until it fires):
@@ -1369,7 +1369,8 @@ Identity, etc.).
   `/metrics`. Each query also rides an `ehdb.query` tracing span
   carrying `execution_id`.
 - **EHDB tier service — the server half**
-  ([noetl/ai-meta#260](https://github.com/noetl/ai-meta/issues/260)):
+  ([noetl/ai-meta#260](https://github.com/noetl/ai-meta/issues/260), introduced by
+  [worker#270](https://github.com/noetl/worker/pull/270)):
   the writer-fronted face on `:9110` that `primary` promotes to
   authoritative. Until #260 it recorded **nothing** — its whole
   observability was four `tracing` lines, three on failure paths — so

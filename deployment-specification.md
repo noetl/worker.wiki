@@ -598,14 +598,43 @@ defaults to off.
 > asserts its verdict equals `decide`'s, so the sites cannot drift apart about
 > what `primary` means.
 >
-> The remaining reasons not to flip are operational, not structural: **no tier is
-> `primary` in any environment**, the tier-service address is set nowhere,
-> `NOETL_EHDB_TIER_QUERY_SOURCE` is unset everywhere (so a flip today would serve
-> from per-pod fragments — see its row below), and the prod path has never been
-> exercised. The full precondition list is
+> 🟢 **FLIPPED 2026-08-13 — the event-log tier is `primary` and SERVING in
+> prod** on worker **v5.118.1** / server **v3.81.0**. The paragraph that stood
+> here said no tier was `primary` anywhere, the tier-service address was set
+> nowhere and `NOETL_EHDB_TIER_QUERY_SOURCE` was unset everywhere; all three are
+> now false. Live prod values are in the **Live prod configuration** table
+> below. Serving evidence: `served_primary`=232 with every demote outcome 0,
+> `serve_state: served_primary` in the endpoint reply, and the *IS SERVING* log
+> line. The pre-flip gate ran 20 executions on a fresh store: **0 divergence,
+> 20/20 full-set match, tier-service append errors 0, store parses 580/580**,
+> and all five replicas returned the same 29 records. The full precondition list is
 > [`playbooks/257-serve-readiness/GO-LIVE.md`](https://github.com/noetl/ai-meta/blob/main/playbooks/257-serve-readiness/GO-LIVE.md).
 > See [Umbrella: EHDB Primary Serve Path](https://github.com/noetl/ai-meta/wiki/Umbrella-EHDB-Primary-Serve)
 > ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
+>
+> **Live prod configuration (2026-08-13, `shastaratech-noetl-prod` ns `noetl`):**
+>
+> | where | variable | value |
+> | :-- | :-- | :-- |
+> | writer (`noetl-cmdbus-writer`) | `NOETL_EHDB_TIER_SERVICE_BIND` | `0.0.0.0:9110` |
+> | writer | `NOETL_EHDB_TIER_SERVICE_DIR` | `/data/eventbus/ehdb-tier` — on the **eventbus RWO PVC**, not pod-local |
+> | worker pools (×3) | `NOETL_EHDB_EVENTLOG` | **`primary`** |
+> | worker pools | `NOETL_EHDB_TIER_QUERY_SOURCE` | `service` |
+> | worker pools | `NOETL_EHDB_TIER_SERVICE_ADDR` | `noetl-cmdbus-writer-0.noetl.svc.cluster.local:9110` |
+> | worker pools | `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE` | `server` (worker hook disarmed) |
+> | server | `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE` | `server` |
+> | server | `NOETL_EHDB_WORKER_QUERY_URL` | `http://noetl-worker-rust-metrics.noetl.svc.cluster.local:9090` |
+> | server | `NOETL_EHDB_CROSSSTORE_PARITY_ENABLED` | `true` |
+>
+> ⚠ **`served_primary` is per-pod.** The server's mirror relay targets the
+> `noetl-worker-rust-metrics` Service, so appends land on whichever
+> `app=noetl-worker-rust` pod it reaches, and the system pools receive none.
+> Sum across replicas when alerting — a single pod reading 0 is not a demotion.
+>
+> ⚠ **`NOETL_EHDB_TIER_QUERY_SOURCE=service` without `NOETL_EHDB_TIER_SERVICE_ADDR`
+> falls back to `local` with only a WARN.** Setting the query source alone gives
+> `downgraded_local` — a read that looks correct and answers from a pod-local
+> fragment. Always set the pair.
 >
 > ⚠ **Only the event-log tier can be flipped today.** `kv`, `object`,
 > `projection` and `vector` have a `serve_primary_cycle`, but its only caller is

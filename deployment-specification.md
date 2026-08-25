@@ -700,10 +700,55 @@ The bus has been live in prod since T5; the storage tiers are shadow-only
 | `NOETL_EHDB_EVENTLOG` | driver for the **event-log** tier |
 | `NOETL_EHDB_KV` | driver for the **KV** tier |
 | `NOETL_EHDB_OBJECT` | driver for the **object/blob** tier |
-| `NOETL_EHDB_PROJECTION` | driver for the **projection** tier |
+| `NOETL_EHDB_PROJECTION` | driver for the **projection** tier — see the note below; its meaning WIDENED in ai-meta#265 |
 | `NOETL_EHDB_VECTOR` | driver for the **vector** tier |
 | `NOETL_EHDB_LOCAL_REFERENCE_LOG` | local reference-log mode |
 | `NOETL_EHDB_TENANT`, `NOETL_EHDB_NAMESPACE` | scoping for the Flight SQL surface |
+
+
+**The projection tier's `shadow` means more since ai-meta#265, and prod already
+sets it.**
+
+⚠ Two corrections worth stating plainly, because both were recorded wrongly
+before:
+
+1. **Prod has set `NOETL_EHDB_PROJECTION=shadow` on all three worker
+   deployments for some time.** The 2026-08-14 kind-gate exit note claiming *"no
+   `NOETL_EHDB_PROJECTION*` variable exists on any prod workload"* was wrong. A
+   gate's exit assertion is itself a representation.
+2. **What that value reaches changed.** Before #265 it selected a mode whose
+   only caller was `bin/ehdb-selfcheck`. Since A1/A2 the same value additionally
+   reaches the tier-generic store (`projection.jsonl`, its own file and its own
+   lock) and the **write-path** serve decision through `primary_serve::decide`.
+   `shadow` still resolves to *"the incumbent is authoritative"* and the tier
+   receives nothing at all unless the **server** carries
+   `NOETL_EHDB_PROJECTION_MIRROR_SOURCE=server`.
+
+The worker's half of the projection tier is deliberately small:
+
+- **No pod-local write path, by design.** A `local` resolution is refused
+  **503** with a reason. The event log has one only because it predates the tier
+  service; giving the projection tier one would build N disjoint per-pod
+  fragments that a `primary` flip would promote while the incumbent holds
+  everything.
+- Therefore `NOETL_EHDB_TIER_QUERY_SOURCE=service` and a reachable
+  `NOETL_EHDB_TIER_SERVICE_ADDR` are **hard prerequisites** for the projection
+  tier, not tuning.
+- The worker cannot read `noetl.projection_snapshot` at all
+  (`data-access-boundary.md`), so it has no `worker` mirror mode — the mirror is
+  server-authored or absent.
+- `worker/src/ehdb/projection.rs` still carries `shadow_project` /
+  `fold_window_authoritative`, which compare EHDB to a second copy of EHDB's own
+  logic. That is a useful engine-conformance drive and it is **not**
+  serve-readiness evidence; the evidence is the server-side cross-store
+  comparator against the incumbent's rows.
+
+Server-side variables (`NOETL_EHDB_PROJECTION_MIRROR_SOURCE`,
+`..._PARITY_ENABLED`, `..._READ_SOURCE`, `..._MIRROR_ASYNC`,
+`..._PARITY_LAG_TOLERANCE_SECS`) are documented on the
+[noetl/server deployment-specification](https://github.com/noetl/server/wiki/deployment-specification)
+page. Cutover order and gating:
+[`playbooks/265-projection-tier/CUTOVER.md`](https://github.com/noetl/ai-meta/blob/main/playbooks/265-projection-tier/CUTOVER.md).
 
 **Writer-fronted tier service** ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257)).
 Unset everywhere today; the client is a strict no-op without an address, which is

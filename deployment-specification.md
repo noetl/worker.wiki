@@ -695,6 +695,8 @@ The bus has been live in prod since T5; the storage tiers are shadow-only
 | Variable | Purpose |
 | :-- | :-- |
 | `NOETL_EHDB_ENABLED` | master switch for the EHDB client surface |
+| `NOETL_EHDB_SEAL_MAX_AGE_MS` | *(unset)* | no | **LIVE ON PROD: `5000`** (on `noetl-cmdbus-writer`). Age-based seal trigger for the L0 active part — an idle shard seals after this long instead of waiting for a size or record-count threshold that may never arrive. ⚠ Matters because the D1 durability window's *pre-seal* term is the dominant one on a quiet shard, and nothing else bounds it. Unset means `None` means unchanged; **before ehdb#334 the knob was not read at all, so setting it on prod would have silently done nothing** — an inert-flag case that is now live. |
+| `NOETL_EHDB_CATALOG_MIRROR_SOURCE` | *(unset)* | no | **LIVE ON PROD: `server`** (on `noetl-cmdbus-writer`). Which producer is allowed to author catalog-tier appends, mirroring the shape of `NOETL_EHDB_EVENTLOG_MIRROR_SOURCE`. ⚠ It has its own variable **deliberately** rather than borrowing the event log's: a tier whose producer is configured by another tier's variable is a coupling nobody would predict from reading either one. |
 | `NOETL_EHDB_MODE`, `NOETL_EHDB_CLIENT_ROLE`, `NOETL_EHDB_CAPABILITIES` | client posture and declared capabilities |
 | `NOETL_RUN_MODE` | run posture the contract checks against |
 | `NOETL_EHDB_EVENTLOG` | driver for the **event-log** tier |

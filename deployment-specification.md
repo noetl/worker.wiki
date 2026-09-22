@@ -106,7 +106,7 @@ What the binary expects from its environment to start cleanly:
 | `9090` | HTTP | Prometheus scrape endpoint at `/metrics` + `/healthz` + `/readyz` + `/livez`, **and** the read-only EHDB tier-query route `GET /ehdb/tiers/{tier}` | `${WORKER_METRICS_BIND}` (default `0.0.0.0:9090`) |
 | `9100` | TCP | **Command-bus writer host only** — feed ingest; the server publishes commands here | `${NOETL_COMMAND_BUS_INGEST_BIND}` |
 | `9101` | TCP | **Command-bus writer host only** — claim coordinator; worker replicas compete for commands here | `${NOETL_COMMAND_BUS_CLAIM_BIND}` |
-| `9102` | HTTP | **Command-bus writer host only** — `/metrics` carrying `ehdb_feed_total_lag` / `ehdb_feed_shard_lag{shard}` (the KEDA scale signal) | `${NOETL_COMMAND_BUS_METRICS_BIND}` |
+| `9102` | HTTP | **Command-bus writer host only** — `/metrics` carrying `ehdb_feed_total_lag` / `ehdb_feed_shard_lag{shard}` / `ehdb_feed_subject_lag{subject}` (the KEDA scale signal).  ⚠ **Not a cheap read** — it also samples the durability window and takes the engine lock, so a slow tier op blocks it; see [cmdbus-writer-tier-service](cmdbus-writer-tier-service) | `${NOETL_COMMAND_BUS_METRICS_BIND}` |
 
 The scrape port also carries the **EHDB Data Query Interface**
 data-plane read handler ([noetl/ai-meta#178](https://github.com/noetl/ai-meta/issues/178)):
@@ -228,6 +228,29 @@ request: Kubernetes only routes / completes a rollout once `worker_ready=1`.
 The warmup also completes **before** the pull loop starts claiming, so the first
 orchestration is warm even where the probe is not wired (e.g. the metrics port
 is not fronted by a Service).
+
+### ⚠ The writer role's deployed probes are weaker than this
+
+The table above describes the HTTP probes the binary serves on `:9090`.  The
+prod `noetl-cmdbus-writer` StatefulSet does **not** use them — it probes
+`cmdbus-claim` (`:9101`) over **TCP, for liveness as well as readiness**:
+
+```yaml
+livenessProbe:  { tcpSocket: { port: cmdbus-claim }, timeoutSeconds: 1,
+                  periodSeconds: 20, failureThreshold: 3 }
+readinessProbe: { tcpSocket: { port: cmdbus-claim }, timeoutSeconds: 1,
+                  periodSeconds: 5,  failureThreshold: 3 }
+```
+
+A listening socket passes a TCP probe whatever the process is doing behind it,
+so the writer reports `Ready` with `Restart Count: 0` through a stall of any
+length.  On 2026-09-22 that hid an 18-hour degradation in which the tier
+service's `read_execution` ran to a ~36s tail and took the whole product with
+it ([noetl/ai-meta#351](https://github.com/noetl/ai-meta/issues/351)).  Same
+class as [noetl/ai-meta#322](https://github.com/noetl/ai-meta/issues/322), and
+worse: there only readiness was TCP.
+
+Full detail: [cmdbus-writer-tier-service](cmdbus-writer-tier-service).
 
 ## NATS layout
 

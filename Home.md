@@ -51,6 +51,7 @@ noetl-worker (this crate)
 - **[Release pipeline](https://github.com/noetl/worker/wiki/release-pipeline)** — semantic-release → `release-worker` flow; the GitHub-Actions safeguard gotcha and the workaround.
 - **[Worker credentials](https://github.com/noetl/worker/wiki/worker-credentials)** — `NOETL_KEYCHAIN_ENV_VARS` allow-list (5.7.0+, noetl/ai-meta#34) that lifts platform-mounted Secret env vars into the in-process keychain map for playbook `ctx.get_secret(alias)` lookups.
 - **[nats and mcp tool kinds](https://github.com/noetl/worker/wiki/nats-mcp-tool-kinds)** — playbook config shape, credential wiring, and dispatch path for the `nats` (2.15.0) and `mcp` (2.16.0) tool kinds picked up by the `noetl-tools` bump in this version.
+- **[cmdbus-writer: tier service and the engine lock](https://github.com/noetl/worker/wiki/cmdbus-writer-tier-service)** — the writer role (`NOETL_COMMAND_BUS_HOST` / `NOETL_EVENT_BUS_HOST`): why the `:9102` lag endpoint shares the engine lock with tier reads, the `health`-vs-`read_execution` pairing that tells contention from a wedge, and why the writer's TCP-only probes cannot see a stall.
 - **[Deployment specification](https://github.com/noetl/worker/wiki/deployment-specification)** — durable reference for deploying noetl-worker: runtime contract, NATS layout, KEDA scaling, full env-var catalogue with rationale, snowflake node-id derivation, secrets handling, kind-validation procedure.  Updated in lockstep with code per `wiki-maintenance.md`.
 
 ## Distribution channels

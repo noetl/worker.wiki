@@ -12,6 +12,7 @@
 ### Operations
 
 - [Deployment specification](deployment-specification)
+- [cmdbus-writer: tier service and the engine lock](cmdbus-writer-tier-service)
 
 ### Related repos
 

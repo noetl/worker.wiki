@@ -1,4 +1,4 @@
-# cmdbus-writer: the tier service and the engine lock
+# cmdbus-writer: the tier service and the shared Tokio runtime
 
 The `noetl-worker` binary has a second role beyond the pull loop. With
 `NOETL_COMMAND_BUS_HOST=true` and `NOETL_EVENT_BUS_HOST=true` it becomes the
@@ -9,19 +9,63 @@ This page records two facts about that role that are not obvious from the code
 and cost a production diagnosis to establish
 ([noetl/ai-meta#351](https://github.com/noetl/ai-meta/issues/351), 2026-09-22).
 
-## 1. The lag endpoint shares a lock with the data path
+## 1. The tier service and the buses share a RUNTIME, not a lock
 
-`:9102/metrics` is the command-bus lag face — the KEDA scale signal. It is not
-a plain counter read. It also samples the D1 durability window, and to do that
-it **takes the engine lock**. The endpoint publishes whether it managed to:
+> ⚠ **Corrected 2026-09-23.** An earlier version of this page said the tier
+> service "takes the engine lock" and that a slow tier operation holding that
+> lock blocks the `:9102` scrape. **That is wrong**, and it was wrong in a page
+> written to `representation-drift.md`. The two subsystems share no lock:
+>
+> * `tier_store` uses `ehdb_reference` with a per-store-path
+>   `tokio::sync::RwLock` (`src/ehdb/tier_store.rs:163`); it is **not** an L0
+>   engine — the file says so itself at `tier_store.rs:211`.
+> * The command/event buses use `ehdb_l0::L0Engine` behind a
+>   `std::sync::Mutex` (`ehdb-feed/src/lib.rs:57`, `:500`).
+>
+> Grepping `ehdb_l0|L0Engine` in `tier_store.rs` / `tier_service.rs` matches
+> **comments only** — no type, no import, no call.
+
+What actually couples them is the **shared Tokio runtime**. `src/main.rs` is a
+bare `#[tokio::main]`, so every face — command-bus ingest/claim/lag, event bus,
+tier service, metrics — runs on one multi-threaded runtime whose worker count is
+`available_parallelism()`.
+
+Every tier **data** path is synchronous and runs to completion *on a runtime
+worker thread*, with no `spawn_blocking`:
+
+| path | file:line |
+| :-- | :-- |
+| `append_locked` | `tier_store.rs:535` |
+| `append_batch_locked` | `tier_store.rs:469` |
+| `read_execution_locked` | `tier_store.rs:643` |
+| `scan_locked` | `tier_store.rs:1080` |
+
+The only `spawn_blocking` in the file is `tier_store.rs:713`, the off-request
+index backfill.
+
+**Measured in production, `noetl-cmdbus-writer-0`, 2026-09-23T20:34Z:**
 
 ```
-# HELP ehdb_l0_durability_sample_ok Whether this scrape sampled the durability
-#      window (1) or could not acquire the engine lock (0).
-ehdb_l0_durability_sample_ok 1
+tokio-rt-worker threads : 2          (of 8 total in the process)
+NOETL_EHDB_TIER_MAX_INFLIGHT : 4
+cpu.max                 : 200000 100000   (= 2.0 cores)
+nproc (uncapped view)   : 4
 ```
 
-So a slow tier operation holding that lock blocks the scrape, and the scrape's
+`available_parallelism()` honours the cgroup quota, so the runtime has **two**
+worker threads while the tier permits **four** concurrent synchronous
+multi-hundred-MB file replays. Four such operations therefore occupy the entire
+worker pool and **nothing else in the process runs** — that is the stall, and it
+needs no shared lock to explain the correlation with the buses, the server's
+HTTP surface, or the scrape.
+
+⚠ Moving the tier work to `spawn_blocking` is necessary but **not sufficient**:
+measured in kind, 8 concurrent reads of a 973 MiB segment at `cpu=2` still
+starved a cost-free request, because the blocking pool does not create CPU. The
+same gate with a 243 MiB segment served normally — **segment size is the other
+half of the mechanism.**
+
+So a slow tier operation starves the `:9102` scrape of CPU, and the scrape's
 client sees a connection that was accepted and then never answered. KEDA
 (3s timeout, 10s poll) reports this as:
 
@@ -99,8 +143,8 @@ here *both* are TCP, on the pod that carries both buses.
 
 | signal | where | means |
 | :-- | :-- | :-- |
-| `ehdb_l0_durability_sample_ok` | `:9102`, `:9106` | `0` = the scrape could not take the engine lock; the numbers beside it are stale |
-| `noetl_ehdb_tier_service_duration_seconds{operation}` | `:9090` | compare `health` against `read_execution`; a widening ratio is contention |
+| `ehdb_l0_durability_sample_ok` | `:9102`, `:9106` | ⚠ `0` means the engine mutex was **POISONED** (a thread panicked holding it), **not** contended. `std::sync::Mutex::lock()` blocks; the provider's `.lock().ok()` maps only `PoisonError` to `None` (`command_bus.rs:401`). On a contended lock the scrape does not degrade to `0` — it **blocks**. The HELP text (`command_bus.rs:438`, `event_bus.rs:524`) asserts a contention check the code does not implement. |
+| `noetl_ehdb_tier_service_duration_seconds{operation}` | `:9090` | ⚠ do **not** compare `health` against `read_execution` to detect saturation. The measured window starts after the permit is acquired (`tier_service.rs:591`), so a `health` that queued 999ms still records ~0.38ms, and one shed for lack of a permit is recorded under `conn`/`shed_busy` and never under `health` at all. `health` is a `format!` over a constant with no await point, so it cannot observe runtime starvation either. The series is structurally incapable of showing saturation. |
 | `noetl_ehdb_dataplane_ops_total{outcome="shed_busy"}` | `:9090` | rising = past `NOETL_EHDB_TIER_MAX_INFLIGHT` |
 | `ehdb_feed_subject_lag{subject}` | `:9102` | **per-pool**, so read the right subject: `commands.shared.*` is the user pool, `commands.system.*` the system pool. They diverge. |
 

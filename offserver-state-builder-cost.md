@@ -4,6 +4,18 @@ Measured on prod 2026-10-01. Recorded because a design decision rests on it:
 see [noetl/ai-meta#367](https://github.com/noetl/ai-meta/issues/367) and
 [noetl/ai-meta#366](https://github.com/noetl/ai-meta/issues/366).
 
+## Which pool indexes, and why the user pool's zeros are correct
+
+`NOETL_STATE_BUILDER=offserver` is set on **`noetl-worker-system-pool`** only.
+`noetl-worker-rust` does not set it, so `builder_mode()` returns
+`BuilderMode::Off` — and `WalDrain::from_env` returns `Ok(None)` for `Off`, so
+**the WAL drain is never started there.** No drain means no indexing, which means
+every state-builder series on the user pool reads zero **correctly**. That is by
+design: `Off` means the server-built state is used.
+
+So all-zero state-builder metrics on `noetl-worker-rust` are not a
+misconfiguration. Settled in noetl/ai-meta#368 after it looked like one.
+
 ## Which pod runs it
 
 `NOETL_STATE_BUILDER=offserver` is set on **`noetl-worker-system-pool`**, not on
@@ -21,7 +33,15 @@ uptime every `noetl_worker_state_builder_builds_total` outcome read 0 and
 | **`incomplete`** | 2297 | **30.6%** | **49.1 ms** | **112.83 s** |
 
 `chain_hops_sum / chain_hops_count = 8245 / 740 = 11.1` hops per cold rebuild.
-`index_events` 156 resident.
+
+⚠ **An earlier version of this page cited "`index_events` 156 resident" as a live
+measurement. That was wrong.** `index_events` was a **stale gauge**:
+`finish_batch` refreshed `indexed_executions` and `index_bytes` but not
+`index_events`, so after a terminal eviction the first two dropped to 0 while the
+third kept its old value. Prod read `indexed_executions 0, index_bytes 0,
+index_events 1` — zero executions holding one event, which is what exposed it.
+Fixed in noetl/worker#345; see noetl/ai-meta#368. Do not read residency from
+`index_events` on any build older than that.
 
 Series to read (note the `noetl_worker_` prefix — not `noetl_state_builder_`):
 

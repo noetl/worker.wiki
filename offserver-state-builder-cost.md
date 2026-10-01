@@ -33,6 +33,52 @@ noetl_worker_state_builder_drive_builds_total{outcome}
 noetl_worker_state_builder_index_events
 ```
 
+## ⚠ The `incomplete` total is HISTORICAL, not steady-state
+
+The 2297 `incomplete` builds and their 112.83 s accumulated in a **burst** and
+are not recurring. Measured 2026-10-01 by driving 18 executions on live prod:
+
+| counter | delta over 18 executions |
+| :-- | --: |
+| `builds_total{incremental}` | +53 |
+| `builds_total{cold_rebuild}` | +34 |
+| **`builds_total{incomplete}`** | **+0** |
+| `drive_wait{woken}` / `{timeout}` | +0 / +0 |
+| `drive_builds{fallback_incomplete}` | +0 |
+
+**87 state builds, zero incomplete, zero retry waits, zero fallbacks.** The
+counters were also frozen across a 3-minute idle window, and `incomplete` took +0
+across ~40 minutes of mixed activity while `incremental` took +16.
+
+Likeliest cause of the burst: **pod start with a cold WAL index** — every drive
+finds the tip unindexed while the drain backfills, and the drain holds the mutex
+the build is waiting on, which also explains the 49 ms. The pod has 2d19h
+uptime, so a start-time burst is consistent with the totals.
+
+**Consequence:** do not read `incomplete`'s share of cumulative time as an
+ongoing inefficiency. It is a cold-start cost. Read the *rate*, not the total.
+
+## Why `incomplete` reads 49 ms — it is lock wait
+
+`build_duration_seconds` **includes acquiring the index mutex**
+(`build_started_at` is set before `index.lock().await`), and the contention is
+causally tied to the outcome: a build returns `incomplete` precisely because the
+WAL drain has not applied the tip, and the drain holds that same mutex while
+applying it. `apply_indexed`, `finish_batch` and `rehydrate_execution_from_wal`
+all take it.
+
+`noetl_worker_state_builder_index_lock_wait_seconds_total{outcome}`
+(noetl/worker#344) splits the two: `build_duration − lock_wait` is the work, and
+`lock_wait / builds_total{outcome}` is the mean wait. **Merged but not yet
+deployed**, and the ~45 ms wait / ~4 ms work prediction is therefore an untested
+hypothesis, not a result.
+
+## The retry loop is already event-driven
+
+`drive_wait{woken}=1884` vs `{timeout}=280` — **87% woken** (noetl/ai-meta#130),
+and 129 of 5216 drives (2.4%) reach the fallback. There is no fixed polling
+interval to shorten here.
+
 ## Two things this overturns
 
 **1. `cold_rebuild` is the cheapest outcome, not the expensive one.** 0.23 ms and

@@ -26,3 +26,4 @@
 
 - [crates.io — noetl-worker](https://crates.io/crates/noetl-worker)
 - [Appendix H — Rust migration](https://noetl.dev/docs/architecture/noetl_global_hybrid_cloud_grid_distributed_architecture_blueprint#h-rust-migration-path-and-unified-executor-roadmap)
+* [Off-server state builder cost](offserver-state-builder-cost)

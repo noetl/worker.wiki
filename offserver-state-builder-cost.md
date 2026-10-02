@@ -78,6 +78,46 @@ uptime, so a start-time burst is consistent with the totals.
 **Consequence:** do not read `incomplete`'s share of cumulative time as an
 ongoing inefficiency. It is a cold-start cost. Read the *rate*, not the total.
 
+## MEASURED: the split, on worker v6.2.1
+
+`noetl_worker_state_builder_index_lock_wait_seconds_total{outcome}` shipped in
+worker v6.2.1 (noetl/worker#344). Measured on `noetl-worker-system-pool`,
+~45 min after a fresh roll:
+
+| outcome | builds | mean build | mean lock-wait | mean work | wait share |
+| :-- | --: | --: | --: | --: | --: |
+| **`incomplete`** | 4107 | 381.6 µs | **376.6 µs** | **4.9 µs** | **98.7%** |
+| `incremental` | 72 | 1592.9 µs | 1.3 µs | 1591.6 µs | 0.1% |
+| `cold_rebuild` | 31 | 174.2 µs | 1.3 µs | 172.9 µs | 0.7% |
+
+**`incomplete` is 98.7% lock wait**, and its work is 4.9 µs — the HashMap miss
+that path performs. The other two outcomes are the control: 1.3 µs of wait, so
+the mutex is **not generally contended**. It is contended specifically when the
+outcome is `incomplete`, because the drain holds it while applying the very tip
+the build is waiting for.
+
+⚠ **The 49.1 ms figure quoted below was a 2d19h aggregate and does NOT reproduce
+per-build.** The real per-build wait on a fresh pod is ~377 µs — 119x smaller.
+The aggregate was dominated by a startup burst with a far larger WAL backlog than
+a normal roll faces. Reading the rate, not the total, applies to this page's own
+earlier numbers.
+
+**How to read these series:**
+```
+mean lock wait = index_lock_wait_seconds_total{outcome} / builds_total{outcome}
+mean work      = build_duration_seconds_sum{outcome}/count - mean lock wait
+```
+
+### Confirmed empirically: the burst is cold-start
+
+**4107 `incomplete` builds in ~45 minutes on a freshly-rolled pod**, versus 2297
+accumulated over 2d19h on the previous one. Dispatch showed it from the outside
+too: the first two executions after the roll took 79 s and 36 s, then settled to
+10 s — *better* than the 12–16 s pre-roll baseline.
+
+So a worker roll costs a brief dispatch blip while the index backfills, and then
+runs at or better than before. Expect that; it is not a regression.
+
 ## Why `incomplete` reads 49 ms — it is lock wait
 
 `build_duration_seconds` **includes acquiring the index mutex**

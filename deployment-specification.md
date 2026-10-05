@@ -1400,6 +1400,51 @@ deployment + a pyarrow validation client live in
 (`ci/manifests/noetl/ehdb-flightsql-deployment.yaml`,
 `ci/validation/ehdb_flightsql_client.py`).
 
+### Projector loop (noetl/ai-meta#103 phase 2b) — all six documented 2026-10-04
+
+**Not armed anywhere.** `NOETL_PROJECTOR_ENABLED` is unset on every prod workload,
+so no loop runs and the orchestrator self-writes the snapshot exactly as today.
+Blast radius is zero until two flags are flipped — this one, and the server-side
+`NOETL_PROJECTOR_OWNS_SNAPSHOT`, which has its own default of false.
+
+Added here because `drift-audit.sh env-docs` reported them absent (Rule 2a).
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_PROJECTOR_ENABLED` | unset (off) | no | **Arms the projector loop**, which drains the EHDB events feed and advances `noetl.projection_snapshot` via `POST /api/internal/projection/advance`. Truthy set is `1`/`true`/`yes`/`on`, case-insensitive. ⚠ Setting it **fails startup** rather than degrading if `NOETL_INTERNAL_API_TOKEN` or `NOETL_EVENT_BUS_CLAIM_ADDR` is empty — a projector with nothing to connect to would otherwise look armed and do nothing. |
+| `NOETL_PROJECTOR_GROUP` | `DEFAULT_PROJECTOR_GROUP` | no | Consumer group for the feed. ⚠⚠ **Startup refuses the materializer's group outright.** Sharing a group splits the feed between the two consumers, so each sees roughly half the events and **neither reports an error** — the projector would advance half the executions and look healthy. That is a silent-wrong state, so it is rejected loudly at config time rather than detected later. |
+| `NOETL_PROJECTOR_BATCH` | `64` | no | Events claimed per poll, **clamped to 1..=1000**. |
+| `NOETL_PROJECTOR_IDLE_SLEEP_MS` | `500` | no | Sleep when the feed is empty. |
+| `NOETL_PROJECTOR_ERROR_BACKOFF_MS` | `2000` | no | Sleep after a failed pass. |
+| `NOETL_PROJECTOR_TIMEOUT_MS` | `1000` | no | Per-call HTTP timeout for `advance`. ⚠ Bounded on purpose and generous on purpose: `advance` recomputes a snapshot per execution so a large batch is legitimately slow, and a timeout below that turns a working-but-slow projector into a failing one — but it must be bounded, because `reqwest::Client::new()` has **no timeout at all**, the defect noetl/worker#324 fixed in this crate. |
+
+⚠ All six are read through `env_u32`/`env_u64`/`env::var` helpers rather than a
+single config struct, so a read-set scan that greps only `env::var("NOETL_…")`
+undercounts this module.
+
+### Step-failure and dead-letter semantics — documented 2026-10-04
+
+Both change **what a run does**, not what it reports, which is why both default off.
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EXECUTION_FAIL_ON_STEP_ERROR` | off | no | **Does a failing step fail its execution?** (noetl/server#434.) Truthy `1`/`true`/`yes`/`on`. Off ⇒ byte-identical to the long-standing behaviour. Same posture and reason as `NOETL_EXECUTION_STATUS_FROM_STEPS` ([noetl/ai-meta#251](https://github.com/noetl/ai-meta/issues/251)): any playbook relying on an erroring step to continue begins failing when this is on, so it must be a deliberate flip rather than a side effect of deploying an image. ⚠⚠ **LIVE as `true` on all four prod workloads** — `noetl-worker-rust`, `noetl-worker-system-pool`, `noetl-worker-system-pool-shard1` and `noetl-cmdbus-writer` — and it had no row on this page. |
+| `NOETL_MATERIALIZER_DEAD_LETTER` | off | no | **Park an un-insertable event instead of redelivering it for ever.** Truthy `1`/`true`/`yes`/`on`. Off ⇒ today's delivery guarantee. On, an event the server will never accept is acked and parked in `noetl.event_dead_letter` instead of holding the head of the ordered drain while every other execution's `command.completed` queues behind it. That blockage is measured: prod 2026-09-27 had five `playbook.failed` events from 09-24 still looping three days later, 120,545 project errors, 271s projection lag, 1,283 executions abandoned. ⚠ Enabling it **changes delivery guarantees**, so it is a deliberate flip for the same reason poison-command dead-lettering is ([noetl/ai-meta#249](https://github.com/noetl/ai-meta/issues/249)). **Not set on prod.** ⚠ The landing table is provisioned by the server at startup; it was also missing from the DDL the deploy applies until noetl/noetl#709. |
+
+### EHDB tier store bounds — documented 2026-10-04
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_TIER_SEAL_MAX_BYTES` | unset ⇒ **never seal** | no | Byte threshold at which the tier store seals the active segment and starts a new one. **Unset, unparsable or `0` ⇒ no sealing ⇒ byte-identical to an unsealed store**, which has exactly one segment: the file that exists now. ⚠ Fail-safe direction is deliberately *off* — a typo must not start rotating a `primary`-serving tier's store behind the operator's back. Exists because an unbounded store OOM-killed `noetl-cmdbus-writer-0` repeatedly on 2026-09-20, at a 4 GiB limit and again at 8 GiB: raising the limit is a delay, bounding the store is the fix. ⚠⚠ **LIVE on `noetl-cmdbus-writer` as `268435456` (256 MiB)**, undocumented here until now. |
+| `NOETL_EHDB_TIER_SHED_AFTER_MS` | `1000` | no | How long an accepted tier request waits for a concurrency permit before it is shed with an explicit busy error. Chosen against the client budget, not picked round: the prod tier client times out at **2s**, so a request that has not started work within 1s is better answered than left to expire silently. Waiters are additionally capped at `TIER_MAX_INFLIGHT × TIER_MAX_WAITERS_MULTIPLE` (8), because accepting unconditionally must not turn a memory spike into an unbounded task list. |
+
+### Shadow-tier mirror sources ([noetl/ai-meta#348](https://github.com/noetl/ai-meta/issues/348)) — documented 2026-10-04
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_KV_MIRROR_SOURCE` | `worker` | no | Which component mirrors into the **KV** shadow tier. `worker` (default) = the worker's emit chokepoint; `server` = the server's write chokepoint, and the worker's own mirror disarms. ⚠ Anything unrecognised — **including an empty value** — resolves to `worker`, so a typo restores the pre-change mirror rather than disarming both halves and leaving the tier silently empty while `NOETL_EHDB_*` still reads `shadow`. Not set on prod. |
+| `NOETL_EHDB_OBJECT_MIRROR_SOURCE` | `worker` | no | The same, for the **object** shadow tier. Each tier gets its own variable rather than borrowing the event log's, because a tier whose producer is configured by another tier's variable is a coupling nobody would predict from reading either one. Not set on prod. |
+
 ## Secrets handling
 
 Same shape as the server:

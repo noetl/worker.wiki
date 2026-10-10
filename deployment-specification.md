@@ -1335,7 +1335,9 @@ below its own persisted cursor.  The same fact is on `/metrics` as
 `ehdb_feed_shard_lag{shard}` + `ehdb_feed_total_lag` (the KEDA trigger —
 undelivered + delivered-but-unacked) ·
 `ehdb_feed_shard_committed{shard}` (the acked-through cursor, i.e. what a
-restart would resume from).  Across a writer restart the committed
+restart would resume from).  ·
+**`ehdb_feed_shard_inflight{shard}` + `ehdb_feed_total_inflight`**
+(delivered-but-unacked depth, from ehdb v0.7.0).  Across a writer restart the committed
 cursor should pick up roughly where it left off; a jump back toward 0
 with a lag spike to the size of the log is the replay regression #208
 fixed.
@@ -1349,6 +1351,30 @@ replay happened (proven by exact command accounting), but the line
 cannot distinguish "resumed" from "replayed from 0".  Until
 [noetl/ehdb#304](https://github.com/noetl/ehdb/pull/304) lands, confirm
 a resume by counting delivered commands, not by reading the cursor.
+
+⚠️⚠️ **`inflight` must be sampled, never defaulted.**  `render_snapshot`
+publishes this family unconditionally, and per its own HELP text **high
+lag with zero in-flight is the stalled-consumer reading**.  So a writer
+that fills the field with a literal `0` does not report "unknown" — it
+reports an outage, on every scrape, for a bus that is working.  The pair
+is what separates two opposite conditions that `lag` alone renders
+identically:
+
+| `lag` | `inflight` | what is happening |
+| --: | --: | :-- |
+| high | **0** | nothing is being worked on — consumers absent, stalled, or not polling |
+| high | at cap | consumers saturated and making progress |
+| 0 | 0 | drained |
+
+⚠️ And **a drained bus cannot tell you the sampler works**: lag 0 /
+inflight 0 is both the honest drained reading and what a hardcoded zero
+looks like.  The discriminating state is claimed-but-unacked work, which
+is why `tests/cmdbus_writer_metrics.rs` claims three records without
+acking and asserts the scrape reads `inflight=3` while `lag` stays at 6 —
+`lag` counts undelivered **plus** unacked, so a poll-without-ack moves it
+by zero.  Before ehdb v0.7.0 the coordinator had no accessor for the
+value, so `0` was the only thing a writer could compile
+([noetl/ehdb#402](https://github.com/noetl/ehdb/issues/402)).
 
 ⚠️ **The exposed lag is whole-shard, not per-pool.**
 `ehdb_feed_total_lag` counts every subject past one committed cursor,

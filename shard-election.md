@@ -5,9 +5,12 @@ The per-shard leader election the writer runs over Kubernetes
 [noetl/ai-meta#460](https://github.com/noetl/ai-meta/issues/460); the fence that
 acts on its output is **C3** and is a separate decision.
 
-**Status: shipped, flag-off.** `NOETL_EHDB_ELECTION` defaults to `false`.
-Nothing in prod sets it at the time of writing, and the RBAC it needs does not
-exist yet.
+**Status: open in review, flag-off** — the store in
+[noetl/worker#352](https://github.com/noetl/worker/pull/352), the driver in
+[#353](https://github.com/noetl/worker/pull/353). ⚠ Neither is merged, so this
+page describes code that is not yet in any release; "merged" and "running in
+prod" are separate questions again after that. `NOETL_EHDB_ELECTION` defaults to
+`false`, nothing in prod sets it, and the RBAC it needs does not exist yet.
 
 ## What it is for
 

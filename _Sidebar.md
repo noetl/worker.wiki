@@ -12,6 +12,7 @@
 ### Operations
 
 - [Deployment specification](deployment-specification)
+  * [Shard election (C2)](shard-election)
 - [cmdbus-writer: tier service and the engine lock](cmdbus-writer-tier-service)
 
 ### Related repos

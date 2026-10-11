@@ -3,6 +3,7 @@
 > **NATS is removed from the worker's command path (2026-08-01).** Commands come
 > from the EHDB bus; the pool comes from `NOETL_FEED_FILTER_SUBJECT`. See
 > [deployment-specification](deployment-specification) and
+- [Shard election (C2)](shard-election) — minting the fencing token: lease over `coordination.k8s.io/v1`, per-process identity, and why `token_valid` is not `holds_lease`.
 > [noetl/ai-meta#220](https://github.com/noetl/ai-meta/issues/220).
 
 

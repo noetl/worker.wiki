@@ -219,8 +219,19 @@ limit in lockstep. The committed manifests wiring this up live in
 upstream NATS / control plane — those have their own failure modes the
 heartbeat covers), so a slow warmup never trips a liveness restart.
 
-`/readyz` (noetl/ai-meta#130) returns **503 `warming`** during boot and **200
-`ready`** once boot warmup has completed — on the drive pool that means the
+`/readyz` (noetl/ai-meta#130, extended by noetl/ai-meta#470) returns **200 only
+when all three hold**: boot warmup is complete, every **required serving face**
+is bound, and every required face has ticked inside the freshness threshold.
+Otherwise **503**, with a body naming which check failed and for which face —
+`warming`, `unbound: command_claim`, `never-served: command_ingest`, or
+`stale: command_claim last ticked 9312ms ago, threshold 4000ms`.
+
+The freshness comparison happens **in-process**, because a Kubernetes probe is
+stateless: it cannot diff two scrapes, so it cannot notice a number that
+stopped moving. See [Serving heartbeats](#serving-heartbeats) below.
+
+Historically it answered only the first condition — **503 `warming`** during
+boot and **200 `ready`** once boot warmup had completed — on the drive pool that means the
 `system/orchestrate` wasm module is Cranelift-compiled + cached (the
 `noetl_worker_ready` gauge flips `0`→`1`).  Gating readiness on warmup hides the
 one-time ~1.5s compile (the cold-start, ~99% `Module::new`) from the first real
@@ -251,6 +262,109 @@ class as [noetl/ai-meta#322](https://github.com/noetl/ai-meta/issues/322), and
 worse: there only readiness was TCP.
 
 Full detail: [cmdbus-writer-tier-service](cmdbus-writer-tier-service).
+
+noetl/ai-meta#470 addresses this. The staged replacement (noetl/ops#335, **not
+applied**) moves readiness to `httpGet /readyz` on the metrics port and adds a
+`startupProbe`, while **liveness stays `tcpSocket`** — see the warning in
+[Serving heartbeats](#serving-heartbeats).
+
+## Serving heartbeats
+
+Each serving face publishes a **monotonic, instance-stamped heartbeat**, packed
+`(timestamp_ms << 12) | sequence` so it strictly increases within a process even
+when two bumps land in the same millisecond. The instance id is a **label**
+rather than part of the integer: it is a uuid, and a changed id is how a reader
+tells *"the counter reset because the process restarted"* from *"the counter
+froze because the loop wedged"* — two facts a bare reset cannot distinguish. It
+is the same `<hostname>#<uuid>` string the shard-election lease holder carries
+(see [shard-election](shard-election)), so the two correlate directly.
+
+### Where the bump goes, and why that is the design
+
+Not after `accept()`: an idle accept loop is healthy, and bumping per connection
+would make a quiet writer look wedged and drop it out of rotation. Not a
+free-running timer task either, which would prove only that *some* task runs.
+
+It is a ticker `select!`ed against the serving future **in the same task**, with
+the future pinned so a tick does not cancel it (`serving_heartbeat::beating`,
+composing inside `graceful::until_stopped`, which already pins-and-selects
+against the stop signal). A bump therefore asserts something narrow and useful:
+**this task was polled**. A task that blocks its thread — the tier service's
+documented deaf-under-saturation shape, a handler holding the engine lock, a
+starved runtime — stops being polled and goes stale.
+
+⚠ What it does **not** catch: a loop progressing normally and returning wrong
+answers. It measures *progress*, which is the noetl/ai-meta#469 class, and
+nothing more. A readiness signal believed to mean more than it does is how the
+TCP probe came to be trusted.
+
+### ⚠⚠ Readiness only — never gate liveness on freshness
+
+Gating liveness on bus freshness would let a slow bind **kill** the writer, and
+this writer has looped fatally on restart before. A restart loop on the
+single-writer host is worse than a writer that is up and not serving, because
+the second state is at least diagnosable. The `startupProbe` covers the bind
+window; while it runs, kubelet suppresses both readiness and liveness, which is
+correct — `/readyz` legitimately answers 503 until the required faces bind, and
+that must read as "not started yet" rather than as a failure.
+
+### ⚠⚠ Required faces are intersected with what the process hosts
+
+Only the writer host binds the bus faces. A user- or drive-pool worker binds
+none of them, so a predicate that required them unconditionally would hold every
+other pool **permanently NotReady** — on the very endpoint noetl/ai-meta#130
+added for those pools' cold start. The required set is therefore intersected
+with the faces the process is *configured* to host, which makes the whole
+feature strictly additive: a worker hosting no buses answers exactly what it
+answered before, the warmup boolean alone.
+
+### Choosing the required set
+
+Container-relative bind times measured on the prod writer (2026-10-16,
+`restarts=0`, container `startedAt` 17:05:13Z):
+
+| face | port | bound at |
+| :-- | :-- | --: |
+| metrics (serves `/readyz`) | 9090 | 1.6 s |
+| command ingest | 9100 | 2.6 s |
+| command claim | 9101 | 2.6 s |
+| event ingest | 9103 | 56.0 s |
+| tier service | 9110 | 60.5 s |
+| event claim | 9104 | **308.4 s** |
+
+⚠ Measured from the **pod's** `startTime` these read 73.6 s–380.4 s, but 72 s of
+that was image pull. Probes measure from **container** start. Using the
+pod-relative figures overstates the fast faces by ~28x.
+
+A NotReady pod is removed from **every** Service that selects it, so requiring a
+later-binding face does not merely delay that face — it makes the faces that are
+already up unreachable for the difference. Requiring event ingest costs +51 s of
+bus unreachability per writer restart; requiring event claim costs **+303 s**.
+
+Hence the default: command ingest + command claim, Ready at ~2.6 s — before the
+old probe's 5 s `initialDelaySeconds` elapsed, so the change costs nothing.
+
+### Metrics
+
+Emitted **unconditionally** for all five faces, including faces that have never
+ticked, so an absent series means *this build lacks the metric* rather than
+*this loop is not running* — the absent-is-not-zero rule, which matters here
+because `Registry::gather` prunes empty families.
+
+| series | meaning |
+| :-- | :-- |
+| `noetl_worker_serving_heartbeat{loop,instance_id,required}` | the packed value |
+| `noetl_worker_serving_heartbeat_age_ms{loop}` | `-1` when never ticked |
+| `noetl_worker_serving_listener_bound{loop}` | listener is bound |
+| `noetl_worker_serving_listener_expected{loop}` | process is configured to host it |
+| `noetl_worker_serving_ready` | what `/readyz` answers |
+
+`..._expected` exists so `bound=0` on a pool that never hosts the face is
+distinguishable from a pool where it should be bound and is not — the two states
+the predicate treats oppositely.
+
+The presence of `noetl_worker_serving_heartbeat` is also the **deployment
+discriminator** for "this build has noetl/ai-meta#470".
 
 ## NATS layout
 
@@ -325,6 +439,15 @@ All env vars the binary reads at startup or runtime, with the
 | `WORKER_MAX_CONCURRENT` | `1` | no | Number of commands this pod processes concurrently.  See [Resources](#resources). |
 | `WORKER_METRICS_BIND` | `0.0.0.0:9090` | no | Bind address for the metrics + health HTTP server.  Override only when you don't want to accept scrape traffic on all interfaces. |
 | `WORKER_NATS_LAG_POLL_INTERVAL` | (see code) | no | Seconds between consumer-lag polls used by the worker's own lag-aware logic (independent of KEDA's external poll).  Tune only when the default is shown to be too lazy or too aggressive. |
+
+### Serving readiness (noetl/ai-meta#470)
+
+See [Serving heartbeats](#serving-heartbeats) for the mechanism these tune.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SERVING_FRESHNESS_MS` | `4000` | no | How stale a required serving face may be before `/readyz` refuses. Derived from the 1 s heartbeat tick rather than picked: it must exceed normal scheduling jitter under load, or a busy-but-healthy writer flaps out of rotation, while staying far under how long a wedged loop should keep taking traffic. At `periodSeconds: 5, failureThreshold: 3` a wedge leaves rotation in ~15–20 s. A compile-time assertion holds the default at ≥ 3 ticks, so tuning the constants cannot produce a flapping build. Raise to ~10 s if real-load jitter proves worse than 4 s; that roughly doubles a wedged writer's dwell time. |
+| `NOETL_SERVING_REQUIRED` | `command_ingest,command_claim` | no | Which faces `/readyz` requires: a comma-separated list of `command_ingest`, `command_claim`, `event_ingest`, `event_claim`, `tier_service`, or the literal `all`. ⚠ Widening is a **cost** decision, not a correctness one — see the bind-time table in [Choosing the required set](#choosing-the-required-set): adding `event_ingest` costs ~+51 s of bus unreachability per writer restart and `all` costs ~+303 s, because a NotReady pod leaves every Service that selects it. ⚠⚠ Widening to include `event_claim` requires raising the writer's `startupProbe.failureThreshold` to ≥ 70 first, or the pod is killed during its own bind window. An **unknown name falls back to the default set and logs a warning** rather than requiring nothing: an empty required set would make `/readyz` answer 200 unconditionally — a readiness probe that cannot fail, which is the defect class this whole mechanism removes. |
 
 ### Server endpoint
 

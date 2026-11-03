@@ -469,6 +469,26 @@ Guards to keep in `emit_event_with_retry`:
 
 The dispatch slot stays held during the wait. A worker terminated while waiting still loses that result, and the execution then waits for the sweep. Log lines: `Event emission failed, retrying` during the wait, `Event emitted after waiting out a server outage` on recovery; `noetl_worker_event_emit_failed_total` counts abandonment.
 
+### Graceful drain on SIGTERM ([noetl/ai-meta#511](https://github.com/noetl/ai-meta/issues/511))
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-- | :-- |
+| `NOETL_WORKER_DRAIN_TIMEOUT_SECS` | `150` (`20` on a process that hosts an EHDB writer) | no | How long a SIGTERM'd worker waits for its in-flight commands before exiting. Before this, `main` dropped the run loop on the signal and the runtime went down with every command in it, so a KEDA scale-in or a roll killed live steps mid LLM call; the orphan guardrail then failed the execution ~3.5 min later. `0` abandons them at once, as before. Read in `src/worker.rs::drain_budget`. |
+
+**The pods need `terminationGracePeriodSeconds: 180`** (set in `noetl/ops` `ci/manifests`), or Kubernetes SIGKILLs a drain that is still within its budget. The writer host keeps its 60 s grace: its drain budget is 20 s, so the 15 s seal still fits.
+
+The sequence on SIGTERM: stop claiming → wait for in-flight commands (heartbeat still running) → deregister → seal the writers, if any.
+
+Guards to keep:
+
+- **Only the bus park races the drain, never the server claim.** `EhdbCommandSource::next` drops an idle `claim_next` on the signal, and dropping it is safe: the coordinator releases anything it had assigned to the closed connection for redelivery. `claim_outcome` (the server-side claim) runs outside that race. Cancelling it after it succeeds is the orphaned command this fix removes.
+- **The heartbeat runs until the drain ends.** The orphan guardrail judges liveness by heartbeat; a draining worker must not look dead.
+- **A drain that runs out of budget says so.** `draining: budget expired with commands still running` at ERROR; those commands meet the guardrail as before.
+
+Log lines: `draining: no new commands; waiting for in-flight commands to finish` (with `in_flight` and `budget_secs`), then `draining: every in-flight command finished` (with `waited_ms`). Metric: `noetl_worker_drain_commands_total{outcome="drained"|"budget_expired"}`, both pinned at 0.
+
+⚠ A drain makes a pod take as long to leave as its longest running step, so a rolling update of a busy pool is slower by that much. That is the point.
+
 ### Transport security (mTLS client)
 
 Secrets Wallet Phase 4b ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),

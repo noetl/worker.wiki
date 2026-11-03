@@ -77,7 +77,14 @@ After `release-worker` succeeds, the new version is on:
 
 - **crates.io** — `cargo install noetl-worker --version X.Y.Z`
 - **GitHub Release** — tarballs for linux x86_64, linux aarch64, darwin arm64
-- **Cloud Build / GHCR** — container image (separate trigger path)
+- **GHCR** — multi-arch image `ghcr.io/noetl/worker:X.Y.Z` (no `v` prefix), built by `publish-image` + `publish-manifest`.
+- **Artifact Registry** (what prod pulls) — `us-central1-docker.pkg.dev/shastaratech-noetl-prod/noetl/noetl-worker-rust:X.Y.Z`, written by `publish-ar`.
+
+### `publish-ar` copies; it does not rebuild ([noetl/ai-meta#515](https://github.com/noetl/ai-meta/issues/515), worker#392)
+
+It used to rebuild the image in Cloud Build, and from v6.11.2 on every release exceeded Cloud Build's 2400 s timeout: AR never got the image and each prod roll needed a manual `crane copy`. Now it runs after `publish-manifest` and submits `cloudbuild-copy.yaml`: `gcrane cp` GHCR → AR, then a verify step that reads both digests back and fails unless they match. It runs as the **Cloud Build service account** (which holds `artifactregistry.writer`); the GitHub Actions identity has no AR role and needs none. v6.11.5 was the first fully green release on this path, AR = GHCR = `sha256:beed0d96…`.
+
+Guard: `release_pipeline::every_artifact_build_job_stamps_the_version` (`src/lib.rs`) treats a source-less `gcloud builds submit` as a copy, requires it to use `cloudbuild-copy.yaml`, and requires that config to compare the digests.
 
 ## Conventional commit prefixes that bump versions
 

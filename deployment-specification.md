@@ -455,6 +455,20 @@ See [Serving heartbeats](#serving-heartbeats) for the mechanism these tune.
 | :-- | :-- | :-: | :-- |
 | `NOETL_SERVER_URL` | (built-in fallback, typically `http://noetl.noetl.svc:8082`) | yes | Initial default URL for the noetl-server HTTP API.  **Note**: as of [noetl/worker#41](https://github.com/noetl/worker/pull/41) the per-command `server_url` from the NATS notification overrides this at runtime, so a worker that picks up a command published by a different server replica (or by the Rust server vs Python server) will correctly route lifecycle events back to the publishing server.  Use an `https://` URL when the server's TLS listener is on (see Transport security below). |
 
+### Surviving a server restart ([noetl/ai-meta#504](https://github.com/noetl/ai-meta/issues/504))
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EVENT_EMIT_OUTAGE_BUDGET_SECS` | `120` | no | How long a step's lifecycle events and credential lookups keep retrying while the server looks like it is restarting: no answer at all, or HTTP 408/429/502/503/504. A prod roll takes about 29 s and the previous window was about 3.5 s, so a step finishing during a roll lost its result and the execution stayed RUNNING until the 24 h non-convergence sweep. `0` restores the old window. Read in `src/client/control_plane.rs::server_outage_budget`. |
+
+Guards to keep in `emit_event_with_retry`:
+
+- **`__orchestrate__` keeps the old window.** Its `call.done` is applied on arrival and issues commands. A late one could repeat a newer drive's commands, and the reconcile re-drives anyway. A step's result has no other copy, so it waits.
+- **A refusal does not spend the budget.** A 400 or a deterministic 500 keeps the old retry count, so a poison event cannot hold a dispatch slot for two minutes.
+- **Retries send the same `event_id`.** A retry after a lost response cannot create a second log row.
+
+The dispatch slot stays held during the wait. A worker terminated while waiting still loses that result, and the execution then waits for the sweep. Log lines: `Event emission failed, retrying` during the wait, `Event emitted after waiting out a server outage` on recovery; `noetl_worker_event_emit_failed_total` counts abandonment.
+
 ### Transport security (mTLS client)
 
 Secrets Wallet Phase 4b ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),

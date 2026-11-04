@@ -139,6 +139,39 @@ should use them. This is the same defect class as
 TCP readiness probe weaker than its HTTP liveness probe on the system pool —
 here *both* are TCP, on the pod that carries both buses.
 
+## 3. Crash recovery of the bus engines (ehdb v0.14.11, worker v6.11.6)
+
+The writer opens three L0 engines — command bus (`/data/cmdbus`), events feed
+(`/data/eventbus`), KV (`/data/eventkv`) — and each logs
+`recovered_active_records=N` at open. From worker **v6.11.6** (ehdb `v0.14.11`,
+[noetl/ehdb#426](https://github.com/noetl/ehdb/issues/426)) that number means
+what it says:
+
+- The engine continues the active part whose last record has the **highest key**.
+  Before, it always reopened `part-000000.active`, which is gone after the first
+  seal. With the writer's 5 s age-seal sweep the live id climbs fast — kind showed
+  `part-000086.active` on the command bus — so after a crash the part holding the
+  last acked records was stranded and `recovered_active_records` read 0 while
+  records were missing.
+- Sealed-but-unuploaded parts are re-registered, and retention's
+  `reclaim_orphans` deletes only parts the manifest covers.
+- ⚠ Bit-rot in **any** `*.active` file now fails the engine open, naming the file.
+
+**Measured on kind (2026-11-04):** executions started, then the writer process
+`SIGKILL`ed with `cmdbus/…/part-000086.active` and `eventbus/…/part-000004.active`
+unsealed → command bus recovered **25**, events feed **38**; Ready ~9 s later;
+all in-flight executions COMPLETED.
+
+⚠ **How to reproduce it honestly.** The kind writer's `/data` is an `emptyDir`: a
+pod delete wipes the store and `recovered_active_records=0` proves nothing. And
+`kubectl exec … kill -9 1` is silently ignored (a PID namespace's init cannot be
+signalled from inside). Kill the process from the node:
+`podman exec noetl-control-plane kill -9 <host pid>`, host pid from
+`crictl inspect --output go-template --template '{{.info.pid}}' <container id>`.
+
+⚠ After any writer restart, the first execution takes ~80 s on kind (old and new
+images alike) while clients reconnect; it is not a regression signal.
+
 ## What to watch
 
 | signal | where | means |

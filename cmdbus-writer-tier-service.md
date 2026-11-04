@@ -172,6 +172,33 @@ signalled from inside). Kill the process from the node:
 ⚠ After any writer restart, the first execution takes ~80 s on kind (old and new
 images alike) while clients reconnect; it is not a regression signal.
 
+### 3a. v6.11.7 (ehdb v0.14.12) — on prod since 2026-11-04 07:27Z
+
+v6.11.6 was never rolled. [ehdb#437](https://github.com/noetl/ehdb/pull/437) fixes the
+live-part choice: when the live part is **empty** because it has just sealed, a stale
+stranded part could be resumed and then sealed over newer parts. v6.11.7 carries the
+fix.
+
+On the prod roll:
+- Ready in 23 s. The election moved from epoch 28 to 29 with the lease held, and
+  `ehdb_fencing_stale_refused_total` stayed 0.
+- Both bus engines opened with `recovered_active_records=0`, which is correct: their
+  live parts were empty.
+- The KV engine also read 0, because the old process sealed its 129-record active part
+  on SIGTERM (`…1199-…1327.eslog`). Only an **unclean** exit leaves records to replay.
+
+On kind, the writer was SIGKILLed with a stale active part planted in cmdbus. It
+came back in 5 s, opened a fresh part, left the planted file byte-identical, and every
+sealed range stayed disjoint.
+
+⚠ **Restart cost on prod is the election, not recovery.** Plan for a 20–60 s write
+outage: the lease is 15 s, and the measured `ehdb_election_failover_window_seconds` is
+21. The 9 s seen on kind has no election.
+
+⚠ The prod bus stores already contain **overlapping sealed parts**: cmdbus 36 pairs,
+eventbus 18. The newest of them was sealed on 2026-09-23, long before v6.11.x.
+Disposition is [ai-meta#520](https://github.com/noetl/ai-meta/issues/520).
+
 ## What to watch
 
 | signal | where | means |

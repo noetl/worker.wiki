@@ -172,7 +172,34 @@ signalled from inside). Kill the process from the node:
 ⚠ After any writer restart, the first execution takes ~80 s on kind (old and new
 images alike) while clients reconnect; it is not a regression signal.
 
-### 3a. v6.11.7 (ehdb v0.14.12) — on prod since 2026-11-04 07:27Z
+### 3a. v6.11.8 (ehdb v0.15.0): on prod since 2026-11-06
+
+[worker#395](https://github.com/noetl/worker/pull/395) moves all five ehdb pins to
+v0.15.0, Release A of the bloom fix
+([ai-meta#517](https://github.com/noetl/ai-meta/issues/517)). Readers accept the
+`scheme`/`b64` bloom fields. With `EHDB_BLOOM_SCHEME` unset, nothing writes them.
+
+Prod order: user pool 06:34Z, `system-pool` 06:50Z, `-shard1` 07:08Z, writer 07:34Z, all
+on `sha256:70c36c12…`; rollback v6.11.7 `sha256:3f81edaf…`. On the writer roll:
+- the new pod took the shard lease at 07:35:00Z (transitions 29 → 30);
+- the 9 `age-seal sweep refused by the epoch fence` warnings fell in the takeover minute
+  and then stopped;
+- every claim and feed cursor resumed `origin="persisted"`;
+- cmdbus and eventbus kept sealing legacy parts, with 0 `scheme`.
+
+⚠ **Kind's writer `/data` is an `emptyDir`**, so a writer roll on kind starts from an
+empty store and proves nothing about reopening one. To validate a writer image, put the
+kind writer on a PVC. On one persisted store, v0.14.12 → v0.15.0 → v0.14.12 → v0.15.0
+resumed every cursor from persisted state, and the manifests carried on.
+
+⚠ **The first turn after a writer restart can lose its gateway ownership record.** The
+gateway keeps execution ownership in this process's KV (`:9107`). Its first write after
+a restart goes over a connection to the old pod and fails with `early eof`. That one
+execution then runs to completion but can never be polled
+([ai-meta#523](https://github.com/noetl/ai-meta/issues/523)). It happened on both the
+v6.11.7 and v6.11.8 writer rolls.
+
+### 3a-prev. v6.11.7 (ehdb v0.14.12): on prod 2026-11-04 07:27Z to 2026-11-06
 
 v6.11.6 was never rolled. [ehdb#437](https://github.com/noetl/ehdb/pull/437) fixes the
 live-part choice: when the live part is **empty** because it has just sealed, a stale

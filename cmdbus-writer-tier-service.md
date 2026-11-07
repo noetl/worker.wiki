@@ -172,7 +172,45 @@ signalled from inside). Kill the process from the node:
 ⚠ After any writer restart, the first execution takes ~80 s on kind (old and new
 images alike) while clients reconnect; it is not a regression signal.
 
-### 3a. v6.11.8 (ehdb v0.15.0): on prod since 2026-11-06
+### 3b. v6.11.9 (ehdb v0.15.1) + `EHDB_BLOOM_SCHEME=2` on the writer: on prod since 2026-11-07
+
+[worker#396](https://github.com/noetl/worker/pull/396) moves the five ehdb pins to
+v0.15.1. With [ehdb#440](https://github.com/noetl/ehdb/pull/440), a bus manifest that is
+well-formed but undecodable **refuses the open** instead of silently falling back to an
+older snapshot. That makes v6.11.9 the safe rollback target once scheme-2 parts exist.
+
+Prod order on 2026-11-07, all on AR `sha256:f866f614…` (rollback v6.11.8):
+1. user pool 15:11Z;
+2. `system-pool` 15:20Z;
+3. `-shard1` 15:31Z, after the first pool's catch-up settled;
+4. writer 15:51Z;
+5. writer armed with `EHDB_BLOOM_SCHEME=2` at 16:34Z.
+
+- **Only the writer is armed.** The pool workers own no store (no `/data`, no PVC), so
+  the variable would do nothing there.
+- **Catch-up after a system-pool roll:** 27 and 22 `WAL chain incomplete` INFO lines
+  over about 7 minutes each, against 2–3 on the v6.11.8 roll. The run that straddled
+  it still completed.
+- **On the arm:** the lease moved (transitions 33), every cursor resumed
+  `origin="persisted"`, and 12 fence refusals fell in the takeover minute.
+- **By 16:44Z:** cmdbus held 24 scheme-2 parts and eventbus 28, including the newest 5
+  of each. `eventkv` switches on its next seal.
+- **False-negative check on prod** (part bytes against blooms): no false negatives on
+  either bus.
+  - Scheme 2: 0 false positives (0/2,460 and 0/2,798).
+  - The newest 200 legacy parts still ran 0.37% and 0.20%, which is the collapse being
+    retired.
+
+⚠⚠ **Rollback is unsetting the env, never an image below v0.15.0.** Kind rehearsed the
+three shapes on a writer PVC holding scheme-2 parts, each with e2e 7/7:
+- restart while armed;
+- un-armed on v6.11.9, which reads scheme 2 and seals legacy;
+- v6.11.8 (ehdb v0.15.0) over the mixed store, which kept all 19 scheme-2 parts.
+
+⚠ #523 struck again on both writer restarts here (15:51Z and 16:34Z): one ranch turn
+each, completed server-side but never pollable.
+
+### 3a. v6.11.8 (ehdb v0.15.0): on prod 2026-11-06 to 2026-11-07
 
 [worker#395](https://github.com/noetl/worker/pull/395) moves all five ehdb pins to
 v0.15.0, Release A of the bloom fix

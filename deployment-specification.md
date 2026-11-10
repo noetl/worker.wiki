@@ -643,6 +643,18 @@ already-in-place trust per
 Net-new business-logic credentials belong in the NoETL keychain,
 not in this allowlist.
 
+### Agent tool (`kind: agent`, [noetl/ai-meta#330](https://github.com/noetl/ai-meta/issues/330))
+
+Status: in PR, not yet released (worker on noetl-tools `=4.5.0`).
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_WORKER_AGENT_TOOL` | unset (off) | to run `kind: agent` | Strict `true` registers noetl-tools' `AgentTool::for_shared_pool()`. When unset, the kind stays unregistered and a command for it fails with "unknown tool", as before. The server admits the kind separately, behind `NOETL_TOOL_KIND_AGENT`, so both flags must be on. The shared-pool tool refuses `framework: claude-code`, which would run a local CLI under the pod's sign-in. Agents whose tools are `mcp_servers:` / `agents:`, and `framework: remote`, run in full. A playbook-bound `tools:` entry is refused before the first model call; on the cluster that needs RFC Phase 6 Stage B. |
+
+Credentials for agent steps come from the keychain. The step's `auth:` and every source's `auth:` (`mcp_servers[*]`, `agents[*]`, `remote`) may be an alias string or an `{type, credential}` block. Each alias is fetched before dispatch (`executor/auth_alias.rs::resolve_auth_slot`) and seeded into the context under its alias. There is no environment fallback for the model key.
+
+`kind: mcp` auth and headers are now sent by noetl-tools' `McpTool`, and `WorkerMcpTool` only delegates to it. Catalog `server: mcp/<path>` resolution and the process-wide `NOETL_PROVIDER_ERROR_TERMINATES` default stay in the worker.
+
 ### Misc / standard tooling
 
 | Variable | Default | Required | Why |
